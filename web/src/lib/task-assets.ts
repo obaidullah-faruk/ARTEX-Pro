@@ -14,7 +14,7 @@ const TASK_ASSET_SOURCE_LABELS: Record<string, string> = {
   anchor: "黑板锚点",
   api: "资产 API",
   company: "企业关联",
-  cyberspace: "网络空间搜索引擎（红队专项）",
+  cyberspace: "网络空间搜索引擎（实验功能）",
   legacy: "历史关联",
   manual: "人工加入",
   system: "系统关联",

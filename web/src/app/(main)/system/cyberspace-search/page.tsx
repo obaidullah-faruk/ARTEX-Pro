@@ -429,7 +429,7 @@ export default function CyberspaceSearchPage() {
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h1 className="font-semibold text-xl tracking-tight">网络空间搜索引擎（红队专项）</h1>
+          <h1 className="font-semibold text-xl tracking-tight">网络空间搜索引擎（实验功能）</h1>
           <p className="text-muted-foreground text-sm">
             仅测试已启用的引擎。测试使用账户接口或固定数据，可能消耗额度，不发送任务资产。
           </p>

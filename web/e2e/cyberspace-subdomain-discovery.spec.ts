@@ -3,11 +3,7 @@ import { expect, test } from "@playwright/test";
 import { authCookieName } from "../src/lib/auth-cookie";
 import { randomUUID } from "node:crypto";
 
-test("new task shows red-team Skill discovery capabilities and sends only selected providers", async ({
-  context,
-  page,
-  baseURL,
-}) => {
+test("new task requires red-team opt-in before selecting cyberspace providers", async ({ context, page, baseURL }) => {
   if (!baseURL) throw new Error("Playwright baseURL is required");
 
   const token = randomUUID();
@@ -89,18 +85,35 @@ test("new task shows red-team Skill discovery capabilities and sends only select
   await page.getByRole("button", { name: "新建任务" }).click();
 
   const dialog = page.getByRole("dialog");
-  await expect(dialog.getByText("网络空间搜索引擎（红队专项）", { exact: true })).toBeVisible();
-  await expect(dialog.getByText(/Worker 加载红队专项 Skill 后，调用 Go 后端/)).toBeVisible();
+  await expect(dialog.getByText("网络空间搜索引擎（实验功能）", { exact: true })).toBeVisible();
+  await expect(
+    dialog.getByText(
+      "勾选搜索引擎后，artex-pro可能根据搜索引擎返回目标拓展更多攻击面，请先评估授权测试范围，按需勾选。",
+      {
+        exact: true,
+      },
+    ),
+  ).toBeVisible();
   await expect(dialog.getByText(/FOFA 支持 ICP 与证书持有者组织关系扩展/)).toBeVisible();
   await expect(dialog.getByText(/自动发现：子域名 \/ ICP备案主体 \/ 证书持有者组织/)).toBeVisible();
 
   const fofa = dialog.getByRole("checkbox", { name: /FOFA/ });
   const hunterHow = dialog.getByRole("checkbox", { name: /hunter\.how/ });
+  const redTeam = dialog.getByRole("checkbox", { name: "红队专项" });
+  await expect(redTeam).not.toBeChecked();
   await expect(fofa).not.toBeChecked();
+  await expect(fofa).toBeDisabled();
   await expect(hunterHow).toBeDisabled();
 
   await dialog.getByLabel("描述").fill("测试对象 example.invalid");
   await dialog.getByLabel("目标").fill("执行授权范围内的安全测试");
+  await redTeam.check();
+  await expect(fofa).toBeEnabled();
+  await fofa.check();
+  await redTeam.uncheck();
+  await expect(fofa).not.toBeChecked();
+  await expect(fofa).toBeDisabled();
+  await redTeam.check();
   await fofa.check();
   await dialog.getByRole("button", { name: "创建", exact: true }).click();
 

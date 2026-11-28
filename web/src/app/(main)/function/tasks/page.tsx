@@ -3099,6 +3099,7 @@ function CreateTaskSheet({
   const [sourceTaskIDs, setSourceTaskIDs] = React.useState<string[]>([]);
   const [companyIDs, setCompanyIDs] = React.useState<number[]>([]);
   const [cyberspaceProviders, setCyberspaceProviders] = React.useState<CyberspaceSearchProvider[] | null>(null);
+  const [redTeamSpecialEnabled, setRedTeamSpecialEnabled] = React.useState(false);
   const [cyberspaceProviderIDs, setCyberspaceProviderIDs] = React.useState<string[]>([]);
   const [cyberspaceProviderError, setCyberspaceProviderError] = React.useState(false);
   const [llmProfileIDs, setLLMProfileIDs] = React.useState<string[]>([]);
@@ -3195,7 +3196,7 @@ function CreateTaskSheet({
         llmProfileIds: llmProfileIDs.map(Number),
         sourceTaskIds: sourceTaskIDs,
         companyIds: companyIDs,
-        cyberspaceProviderIDs,
+        cyberspaceProviderIDs: redTeamSpecialEnabled ? cyberspaceProviderIDs : [],
         timeoutSeconds: timeoutSec,
         seedFirstIntent,
         runWindow: runWindowEnabled ? runWindow : undefined,
@@ -3213,6 +3214,8 @@ function CreateTaskSheet({
       setSelectedTemplateID(null);
       setSourceTaskIDs([]);
       setCompanyIDs([]);
+      setRedTeamSpecialEnabled(false);
+      setCyberspaceProviderIDs([]);
       setLLMProfileIDs([]);
       setTimeoutMin("");
       setRunWindowEnabled(false);
@@ -3238,6 +3241,7 @@ function CreateTaskSheet({
       onOpenChange={(nextOpen) => {
         if (nextOpen) {
           setCyberspaceProviders(null);
+          setRedTeamSpecialEnabled(false);
           setCyberspaceProviderIDs([]);
           setCyberspaceProviderError(false);
         }
@@ -3390,14 +3394,23 @@ function CreateTaskSheet({
             </Field>
 
             <FieldSet className="gap-3">
-              <FieldLegend variant="label">网络空间搜索引擎（红队专项）</FieldLegend>
+              <FieldLegend variant="label">网络空间搜索引擎（实验功能）</FieldLegend>
               <FieldDescription className="text-destructive">
-                勾选后，任务会排入专项 Work 意图；Worker 加载红队专项 Skill 后，调用 Go
-                后端按所选引擎的能力查询被动索引。结果可通过子域名、ICP备案主体、证书持有者组织等关系扩展到靶标单位的其他域名；只有归属证据明确的域名才会登记并创建测试意图。共享
-                IP、CDN、CNAME、证书颁发者等关联线索不会单独作为归属证明，也不会据此自动测试。
-                所有候选仍需通过全局拦截、任务拦截和任务允许规则。查询会消耗供应商额度，后续 Worker 测试会消耗任务的 LLM
-                Token。请确认授权范围后按需勾选。
+                勾选搜索引擎后，artex-pro可能根据搜索引擎返回目标拓展更多攻击面，请先评估授权测试范围，按需勾选。
               </FieldDescription>
+              <label htmlFor="task-redteam-special" className="flex items-center gap-2 text-sm">
+                <Checkbox
+                  id="task-redteam-special"
+                  checked={redTeamSpecialEnabled}
+                  disabled={creating}
+                  onCheckedChange={(checked) => {
+                    const enabled = checked === true;
+                    setRedTeamSpecialEnabled(enabled);
+                    if (!enabled) setCyberspaceProviderIDs([]);
+                  }}
+                />
+                红队专项
+              </label>
               <FieldDescription>
                 每次搜索最多返回 100 条（VirusTotal 子域查询最多 40 条），本任务最多登记 500 个唯一域名。当前 FOFA 支持
                 ICP 与证书持有者组织关系扩展；其他来源按其已实现能力执行。
@@ -3416,7 +3429,10 @@ function CreateTaskSheet({
                     <label
                       key={provider.id}
                       htmlFor={`task-cyberspace-${provider.id}`}
-                      className="flex items-center gap-2 rounded-md border px-3 py-2 text-sm"
+                      className={cn(
+                        "flex items-center gap-2 rounded-md border px-3 py-2 text-sm",
+                        !redTeamSpecialEnabled && "cursor-not-allowed opacity-50",
+                      )}
                     >
                       <Checkbox
                         id={`task-cyberspace-${provider.id}`}
@@ -3424,6 +3440,7 @@ function CreateTaskSheet({
                         disabled={
                           (!provider.asset_lookup_supported && !provider.subdomain_discovery_supported) ||
                           !provider.enabled ||
+                          !redTeamSpecialEnabled ||
                           creating
                         }
                         onCheckedChange={(checked) =>

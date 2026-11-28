@@ -3394,7 +3394,7 @@ function CreateTaskSheet({
             </Field>
 
             <FieldSet className="gap-3">
-              <FieldLegend variant="label">网络空间搜索引擎（红队专项）</FieldLegend>
+              <FieldLegend variant="label">红队专项</FieldLegend>
               <FieldDescription className="text-destructive">
                 勾选后会按所选来源进行被动发现，可能消耗供应商查询额度与 LLM Token。结果先进入候选清单，由 Work Skill
                 评估；仅明确选择且通过归属及拦截规则复核的候选会进入测试。
@@ -3410,7 +3410,7 @@ function CreateTaskSheet({
                     if (!enabled) setCyberspaceProviderIDs([]);
                   }}
                 />
-                红队专项
+                网络空间搜索引擎（实验功能）
               </label>
               <FieldDescription>
                 每个来源每次最多发现 100 条（VirusTotal 最多 40 条），本任务最多保存 500 个候选。FOFA 还提供 ICP、

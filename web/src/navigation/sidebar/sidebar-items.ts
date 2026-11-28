@@ -91,7 +91,7 @@ export const sidebarItems: NavGroup[] = [
       { id: "tools", title: "工具", url: "/system/tools", icon: Wrench },
       {
         id: "cyberspace-search",
-        title: "网络空间搜索引擎（红队专项）",
+        title: "网络空间搜索引擎（实验功能）",
         url: "/system/cyberspace-search",
         icon: CyberspaceSearchIcon,
       },

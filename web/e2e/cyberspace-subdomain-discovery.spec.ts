@@ -85,7 +85,7 @@ test("new task requires red-team opt-in before selecting cyberspace providers", 
   await page.getByRole("button", { name: "新建任务" }).click();
 
   const dialog = page.getByRole("dialog");
-  await expect(dialog.getByText("网络空间搜索引擎（红队专项）", { exact: true })).toBeVisible();
+  await expect(dialog.getByText("红队专项", { exact: true })).toBeVisible();
   await expect(
     dialog.getByText(
       "勾选后会按所选来源进行被动发现，可能消耗供应商查询额度与 LLM Token。结果先进入候选清单，由 Work Skill 评估；仅明确选择且通过归属及拦截规则复核的候选会进入测试。",
@@ -97,7 +97,7 @@ test("new task requires red-team opt-in before selecting cyberspace providers", 
 
   const fofa = dialog.getByRole("checkbox", { name: /FOFA/ });
   const hunterHow = dialog.getByRole("checkbox", { name: /hunter\.how/ });
-  const redTeam = dialog.getByRole("checkbox", { name: "红队专项" });
+  const redTeam = dialog.getByRole("checkbox", { name: "网络空间搜索引擎（实验功能）" });
   await expect(redTeam).not.toBeChecked();
   await expect(fofa).not.toBeChecked();
   await expect(fofa).toBeDisabled();

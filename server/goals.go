@@ -66,6 +66,7 @@ func (s *Server) startTaskEngine(t *Task) {
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
 	}
+	s.seedCyberspaceDiscoveryIntent(t)
 	s.engine.Run(s.ctx, t)
 }
 

@@ -9,9 +9,10 @@ import (
 )
 
 // TaskScope is one row of a task's test scope — the coverage denominator and the
-// per-task authorization edge. Rows come either from insertAssets (source='auto',
-// conservative, one per explicitly-inserted asset) or from the add_task_scope tool
-// (source='agent', for company / domain / network / ICP / keyword scope).
+// per-task authorization edge. Rows come from insertAssets (source='auto',
+// conservative, one per explicitly-inserted asset), the add_task_scope tool
+// (source='agent'), manual task registration (source='manual'), or filtered
+// passive subdomain discovery (source='cyberspace').
 type TaskScope struct {
 	ID        int64  `json:"id"`
 	TaskID    int64  `json:"task_id"`
@@ -53,8 +54,7 @@ func ipToHostCIDR(ip string) string {
 	return ip + "/128"
 }
 
-// upsertTaskScope inserts one scope row idempotently (uq_task_scope). A duplicate is
-// silently ignored. taskID<=0 or empty kind → no-op.
+// upsertTaskScopeResult reports whether the registration added a scope row.
 func (s *AssetStore) upsertTaskScopeResult(ts TaskScope) (bool, error) {
 	if ts.TaskID <= 0 || ts.Kind == "" {
 		return false, nil
@@ -80,20 +80,30 @@ func (s *AssetStore) upsertTaskScopeResult(ts TaskScope) (bool, error) {
 INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason)
 VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''))
 ON CONFLICT DO NOTHING`
-	var (
-		result sql.Result
-		err    error
-	)
+	var exec func(string, ...any) (sql.Result, error)
 	if s.tx != nil {
-		result, err = s.tx.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason)
+		exec = s.tx.Exec
 	} else {
-		result, err = s.db.Exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason)
+		exec = s.db.Exec
 	}
+	result, err := exec(query, ts.TaskID, ts.Kind, companyVal, domainVal, netVal, valueVal, src, ts.Reason)
 	if err != nil {
 		return false, err
 	}
 	rows, err := result.RowsAffected()
-	return rows > 0, err
+	if err != nil || rows > 0 || src != "manual" || (ts.Domain == "" && ts.Net == "") {
+		return rows > 0, err
+	}
+	// An earlier discovery can occupy the unique scope row before explicit task registration.
+	_, err = exec(`
+UPDATE task_scope SET source = 'manual', reason = NULLIF($5,'')
+WHERE task_id = $1 AND kind = $2 AND source <> 'manual'
+  AND domain IS NOT DISTINCT FROM $3::text AND net IS NOT DISTINCT FROM $4::cidr
+  AND company_id IS NULL AND value IS NULL
+  AND (kind IN ('root_domain', 'subdomain')
+       OR (kind IN ('ip', 'cidr') AND masklen(net) = CASE family(net) WHEN 4 THEN 32 ELSE 128 END))`,
+		ts.TaskID, ts.Kind, domainVal, netVal, ts.Reason)
+	return false, err
 }
 
 func (s *AssetStore) upsertTaskScope(ts TaskScope) error {

@@ -481,7 +481,7 @@ function TaskDetailInner() {
           <RetestsTab key={id} taskId={id} />
         </TabsContent>
         <TabsContent value="assets" className="mt-0">
-          <AssetsTab taskId={id} />
+          <AssetsTab key={id} taskId={id} />
         </TabsContent>
         <TabsContent value="coverage" className="mt-0">
           <CoverageGraphTab taskId={id} coverageEnabled={task?.coverage_enabled !== false} />

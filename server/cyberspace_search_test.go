@@ -2,14 +2,19 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -32,6 +37,7 @@ func TestCyberspaceAccountProbe(t *testing.T) {
 		{id: "zoomeye", path: "/v2/userinfo", header: "API-KEY", body: `{"code":60000,"data":{"subscription":{}}}`},
 		{id: "quake_360", path: "/api/v3/user/info", header: "X-QuakeToken", body: `{"code":0,"data":{"id":"fixture"}}`},
 		{id: "virustotal", path: "/api/v3/users/synthetic-user", header: "x-apikey", account: "synthetic-user", body: `{"data":{"type":"user","id":"synthetic-user"}}`},
+		{id: "virustotal", path: "/api/v3/domains/example.com", header: "x-apikey", body: `{"data":{"type":"domain","id":"example.com"}}`},
 		{id: "securitytrails", path: "/v1/ping", header: "APIKEY", body: `{"success":true}`},
 	}
 	for _, tc := range cases {
@@ -54,9 +60,15 @@ func TestCyberspaceAccountProbe(t *testing.T) {
 				if tc.query != "" && (req.URL.Query().Get(tc.query) != fixtureKey || len(req.URL.Query()) != 1) {
 					t.Fatal("expected a query containing only the credential")
 				}
+				deadline, ok := req.Context().Deadline()
+				remaining := time.Until(deadline)
+				if !ok || (tc.id == "securitytrails" && (remaining <= 5*time.Second || remaining > 12*time.Second)) ||
+					(tc.id != "securitytrails" && remaining > 5*time.Second) {
+					t.Fatal("unexpected connection test timeout")
+				}
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
 			})
-			if status, reason := probeCyberspaceProvider(t.Context(), client, provider, fixtureKey, tc.account); status != "passed" || reason != "" {
+			if status, reason, _ := probeCyberspaceProvider(t.Context(), client, provider, fixtureKey, tc.account); status != "passed" || reason != "" {
 				t.Fatalf("status=%s reason=%s", status, reason)
 			}
 		})
@@ -90,28 +102,171 @@ func TestCyberspaceProbeRejectsUnsafeOrInvalidResponses(t *testing.T) {
 					Body:       io.NopCloser(strings.NewReader(tc.body)),
 				}, nil
 			})
-			status, reason := probeCyberspaceProvider(t.Context(), client, provider, "synthetic-fixture", "")
+			status, reason, _ := probeCyberspaceProvider(t.Context(), client, provider, "synthetic-fixture", "")
 			if status != "failed" || reason != tc.reason || count != 1 {
 				t.Fatalf("status=%s reason=%s requests=%d", status, reason, count)
 			}
 		})
 	}
-	client := newCyberspaceProbeClient()
-	client.Transport = cyberspaceRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
-		return nil, context.DeadlineExceeded
-	})
-	if _, reason := probeCyberspaceProvider(t.Context(), client, provider, "synthetic-fixture", ""); reason != "timeout" {
-		t.Fatalf("reason=%s", reason)
-	}
-	for _, id := range []string{"hunter_qax", "hunter_how", "chaos", "virustotal"} {
-		p, _ := cyberspaceProviderByID(id)
-		client.Transport = cyberspaceRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
-			t.Fatal("unverified provider attempted a request")
-			return nil, errors.New("unexpected request")
+	for _, tc := range []struct {
+		reason string
+		err    error
+	}{
+		{"timeout", context.DeadlineExceeded},
+		{"tls_untrusted_certificate", &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}},
+		{"tls_certificate_error", &tls.CertificateVerificationError{Err: errors.New("synthetic certificate mismatch")}},
+		{"dns_error", &net.DNSError{Err: "no such host"}},
+		{"connection_interrupted", syscall.ECONNRESET},
+		{"connection_interrupted", io.ErrUnexpectedEOF},
+		{"network_error", errors.New("synthetic transport failure")},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			client := newCyberspaceProbeClient()
+			client.Transport = cyberspaceRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return nil, tc.err
+			})
+			status, reason, _ := probeCyberspaceProvider(t.Context(), client, provider, "synthetic-fixture", "")
+			if status != "failed" || reason != tc.reason {
+				t.Fatalf("status=%s reason=%s", status, reason)
+			}
 		})
-		if status, _ := probeCyberspaceProvider(t.Context(), client, p, "synthetic-fixture", ""); status != "unverified" {
-			t.Fatalf("%s status=%s", id, status)
-		}
+	}
+}
+
+func TestCyberspaceZoomEyeUsesOtherOfficialAccountEndpoint(t *testing.T) {
+	provider, _ := cyberspaceProviderByID("zoomeye")
+	for _, tc := range []struct {
+		name               string
+		primary, secondary int
+		requests           int
+		status, reason     string
+		region             cyberspaceZoomEyeRegion
+	}{
+		{"regional-key", http.StatusUnauthorized, http.StatusOK, 2, "passed", "", zoomEyeCN},
+		{"both-rejected", http.StatusUnauthorized, http.StatusUnauthorized, 2, "failed", "invalid_credential", ""},
+		{"primary-timeout", 0, http.StatusOK, 2, "passed", "", zoomEyeCN},
+		{"primary-timeout-regional-rejected", 0, http.StatusUnauthorized, 2, "failed", "timeout", ""},
+		{"primary-ok", http.StatusOK, 0, 1, "passed", "", zoomEyeGlobal},
+		{"limited", http.StatusTooManyRequests, 0, 1, "failed", "rate_limited", ""},
+		{"forbidden", http.StatusForbidden, 0, 1, "failed", "access_denied", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newCyberspaceProbeClient()
+			calls := 0
+			client.Transport = cyberspaceRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				expectedHost, status := "api.zoomeye.ai", tc.primary
+				if calls == 2 {
+					expectedHost, status = "api.zoomeye.org", tc.secondary
+				}
+				if req.URL.Host != expectedHost || req.URL.Scheme != "https" || req.URL.Path != "/v2/userinfo" ||
+					req.URL.RawQuery != "" || req.Method != http.MethodPost || req.Header.Get("API-KEY") != "synthetic-key" {
+					t.Fatal("unexpected account verification request")
+				}
+				if status == 0 {
+					return nil, context.DeadlineExceeded
+				}
+				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(`{"code":60000,"data":{"subscription":{}}}`))}, nil
+			})
+			status, reason, region := probeCyberspaceProvider(t.Context(), client, provider, "synthetic-key", "")
+			if calls != tc.requests || status != tc.status || reason != tc.reason || region != tc.region {
+				t.Fatalf("status=%s reason=%s region=%s requests=%d", status, reason, region, calls)
+			}
+		})
+	}
+}
+
+func TestCyberspaceFixtureProbesUseReservedData(t *testing.T) {
+	const fixtureKey = "synthetic-fixture"
+	for _, tc := range []struct{ id, host, path, queryParam, size, response string }{
+		{"hunter_qax", "hunter.qianxin.com", "/openApi/search", "search", "1", `{"code":200,"data":{"total":0,"arr":[]}}`},
+		{"hunter_how", "api.hunter.how", "/search", "query", "10", `{"code":200,"data":{"total":0,"list":[]}}`},
+		{"chaos", "dns.projectdiscovery.io", "/dns/" + cyberspaceFixtureDomain, "", "", `{"domain":"` + cyberspaceFixtureDomain + `","count":0}`},
+		{"chaos", "dns.projectdiscovery.io", "/dns/" + cyberspaceFixtureDomain, "", "", `{"subdomains":0}`},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			p, ok := cyberspaceProviderByID(tc.id)
+			if !ok {
+				t.Fatal("provider missing")
+			}
+			client := newCyberspaceProbeClient()
+			client.Transport = cyberspaceRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.Method != http.MethodGet || req.URL.Scheme != "https" || req.URL.Host != tc.host || req.URL.Path != tc.path || req.Body != nil {
+					t.Fatal("unexpected fixture request")
+				}
+				q := req.URL.Query()
+				if tc.queryParam == "" {
+					if req.Header.Get("Authorization") != fixtureKey || len(q) != 0 {
+						t.Fatal("Chaos should only receive the fixed sample and credential header")
+					}
+				} else {
+					sample, err := base64.URLEncoding.DecodeString(q.Get(tc.queryParam))
+					expected := `ip="192.0.2.1"`
+					if tc.id == "hunter_how" {
+						expected = `domain="example.com"`
+					}
+					if err != nil || string(sample) != expected || len(q) != 7 ||
+						q.Get("api-key") != fixtureKey || q.Get("page") != "1" || q.Get("page_size") != tc.size {
+						t.Fatal("unexpected synthetic search parameters")
+					}
+					start, startErr := time.Parse(time.DateOnly, q.Get("start_time"))
+					end, endErr := time.Parse(time.DateOnly, q.Get("end_time"))
+					if startErr != nil || endErr != nil || end.Sub(start) != 24*time.Hour {
+						t.Fatal("fixture search exceeded its one-day window")
+					}
+					if tc.id == "hunter_qax" && q.Get("is_web") != "1" || tc.id == "hunter_how" && q.Get("fields") != "ip,port" {
+						t.Fatal("fixture result fields were not limited")
+					}
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(tc.response))}, nil
+			})
+			if status, reason, _ := probeCyberspaceProvider(t.Context(), client, p, fixtureKey, "unrelated-account"); status != "passed" || reason != "" {
+				t.Fatalf("a valid empty result returned status=%s reason=%s", status, reason)
+			}
+		})
+	}
+}
+
+func TestCyberspaceFixtureProbeFailureReasons(t *testing.T) {
+	for _, tc := range []struct {
+		id                   string
+		code                 int
+		body, status, reason string
+	}{
+		{"hunter_qax", http.StatusOK, `{"code":401,"data":null}`, "failed", "provider_auth_rejected"},
+		{"hunter_qax", http.StatusOK, `{"code":400,"data":null}`, "unverified", "fixture_rejected"},
+		{"hunter_how", http.StatusTooManyRequests, "", "failed", "rate_limited"},
+		{"hunter_how", http.StatusOK, `{"code":429,"data":null}`, "failed", "rate_limited"},
+		{"hunter_how", http.StatusOK, `{"code":403,"data":null}`, "failed", "access_denied"},
+		{"hunter_how", http.StatusOK, `{"code":401,"data":null,"message":"Token expired"}`, "failed", "provider_auth_rejected"},
+		{"hunter_how", http.StatusOK, `{"code":400,"data":null}`, "unverified", "fixture_query_rejected"},
+		{"hunter_how", http.StatusOK, `{"code":400,"data":null,"message":"The search quota has been used up"}`, "failed", "quota_rejected"},
+		{"hunter_how", http.StatusOK, `{"code":400,"data":null,"message":"Insufficient H points"}`, "failed", "quota_rejected"},
+		{"hunter_how", http.StatusOK, `{"code":400,"data":null,"message":"Upgrade your plan or use H points to call the API"}`, "failed", "hunter_plan_required"},
+		{"hunter_how", http.StatusOK, `{"code":400,"data":null,"msg":"API 查询额度用尽"}`, "failed", "quota_rejected"},
+		{"hunter_how", http.StatusOK, `{"code":400,"data":null,"message":"Your request is restricted"}`, "failed", "hunter_request_restricted"},
+		{"hunter_how", http.StatusOK, `{"code":400,"data":null,"message":"Invalid endpoints"}`, "unverified", "fixture_query_rejected"},
+		{"hunter_how", http.StatusBadRequest, "", "unverified", "fixture_http_rejected"},
+		{"hunter_how", http.StatusOK, `{"code":200,"data":{"list":[]}}`, "failed", "invalid_response"},
+		{"chaos", http.StatusNotFound, "", "unverified", "fixture_rejected"},
+		{"chaos", http.StatusOK, `{"domain":"unrelated.invalid","count":0}`, "failed", "invalid_response"},
+		{"chaos", http.StatusOK, `{"subdomains":["fixture"]}`, "failed", "invalid_response"},
+		{"chaos", http.StatusOK, `{"subdomains":-1}`, "failed", "invalid_response"},
+		{"virustotal", http.StatusUnauthorized, "", "failed", "invalid_credential"},
+		{"virustotal", http.StatusNotFound, `{"error":{"code":"NotFoundError"}}`, "unverified", "fixture_rejected"},
+		{"virustotal", http.StatusOK, `{"data":{"type":"domain","id":"unrelated.invalid"}}`, "failed", "invalid_response"},
+	} {
+		t.Run(tc.id+"_"+tc.reason, func(t *testing.T) {
+			p, _ := cyberspaceProviderByID(tc.id)
+			client := newCyberspaceProbeClient()
+			client.Transport = cyberspaceRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: tc.code, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+			})
+			status, reason, _ := probeCyberspaceProvider(t.Context(), client, p, "synthetic-fixture", "")
+			if status != tc.status || reason != tc.reason {
+				t.Fatalf("status=%s reason=%s", status, reason)
+			}
+		})
 	}
 }
 
@@ -195,7 +350,7 @@ func TestCyberspaceLegacyFOFAEmail(t *testing.T) {
 		}
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"error":false,"isvip":false}`))}, nil
 	})
-	if status, _ := probeCyberspaceProvider(t.Context(), c.client, provider, key, email); status != "passed" {
+	if status, _, _ := probeCyberspaceProvider(t.Context(), c.client, provider, key, email); status != "passed" {
 		t.Fatalf("legacy FOFA account check status=%s", status)
 	}
 	saved.Test = &cyberspaceTest{Status: "passed"}
@@ -216,6 +371,8 @@ func TestCyberspaceRoutesRequireAuthentication(t *testing.T) {
 		{"GET", "/api/cyberspace-search/providers"},
 		{"PUT", "/api/cyberspace-search/providers/fofa"},
 		{"POST", "/api/cyberspace-search/test"},
+		{"GET", "/api/tasks/1/assets/1/cyberspace-preview"},
+		{"POST", "/api/tasks/1/assets/1/cyberspace-observation"},
 	} {
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, httptest.NewRequest(route.method, route.path, nil))
@@ -246,7 +403,7 @@ func TestCyberspacePostgresBatchAndRotation(t *testing.T) {
 		}
 	}
 	defer func() {
-		for _, id := range ids {
+		for _, id := range append(ids, "virustotal", "chaos") {
 			if _, err := pg.Exec(`DELETE FROM settings WHERE key=$1`, "cyberspace_search."+id); err != nil {
 				t.Error(err)
 			}
@@ -271,7 +428,18 @@ func TestCyberspacePostgresBatchAndRotation(t *testing.T) {
 				Body:       io.NopCloser(strings.NewReader(`{"plan":"fixture"}`)),
 			}, nil
 		case "api.zoomeye.ai":
+			if req.Header.Get("API-KEY") == "synthetic-new" {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"code":60000,"data":{"subscription":{}}}`)),
+				}, nil
+			}
 			return &http.Response{StatusCode: http.StatusForbidden, Body: http.NoBody}, nil
+		case "api.hunter.how":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(`{"code":200,"data":{"total":0,"list":[]}}`)),
+			}, nil
 		default:
 			t.Error("unexpected outbound request")
 			return nil, errors.New("unexpected request")
@@ -285,6 +453,18 @@ func TestCyberspacePostgresBatchAndRotation(t *testing.T) {
 		w := httptest.NewRecorder()
 		s.saveCyberspaceSearch(w, r)
 		return w
+	}
+	config, _, err := s.cyberspace.read("chaos")
+	if err != nil || config.Enabled {
+		t.Fatal("new providers must default to disabled")
+	}
+	if w := save("chaos", `{"revision":0,"enabled":true}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("enabling without a key got status=%d", w.Code)
+	}
+	w := save("chaos", `{"revision":0,"api_key":"synthetic-disabled"}`)
+	var provider cyberspaceProviderDTO
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &provider) != nil || !provider.Configured || provider.Enabled {
+		t.Fatalf("saving a key should leave it configured and disabled; status=%d", w.Code)
 	}
 	if w := save("shodan", `{"revision":0,"enabled":true,"email":"fixture@example.invalid"}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("unexpected field for Shodan accepted with status=%d", w.Code)
@@ -333,13 +513,29 @@ func TestCyberspacePostgresBatchAndRotation(t *testing.T) {
 					t.Fatal("provider permission failure was not recorded")
 				}
 			case "hunter_how":
-				if p.Test == nil || p.Test.Status != "unverified" {
-					t.Fatal("provider without independent authentication was marked verified")
+				if p.Test == nil || p.Test.Status != "passed" {
+					t.Fatal("the synthetic query did not participate in the batch test")
+				}
+			case "chaos":
+				if p.Test != nil || !p.Configured || p.Enabled {
+					t.Fatal("batch testing changed the disabled provider")
 				}
 			}
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("batch did not return")
+	}
+	w = save("zoomeye", `{"revision":1,"enabled":true,"api_key":"synthetic-new"}`)
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &provider) != nil || provider.Test != nil || !provider.Enabled {
+		t.Fatalf("saving a new ZoomEye key should invalidate the previous result; status=%d", w.Code)
+	}
+	zoomeye, _ := cyberspaceProviderByID("zoomeye")
+	if err := s.testAndRecordCyberspaceProvider(s.cyberspace, zoomeye); err != nil {
+		t.Fatal(err)
+	}
+	config, _, err = s.cyberspace.read("zoomeye")
+	if err != nil || config.Test == nil || config.Test.Status != "passed" {
+		t.Fatal("ZoomEye retest did not record the result for the new key")
 	}
 	restarted := newCyberspaceSearch(pg, filepath.Dir(s.cyberspace.keyPath))
 	config, stored, err := restarted.read("shodan")
@@ -354,7 +550,77 @@ func TestCyberspacePostgresBatchAndRotation(t *testing.T) {
 		t.Fatalf("clear status=%d", w.Code)
 	}
 	config, _, err = restarted.read("shodan")
-	if err != nil || config.Key != "" {
-		t.Fatal("cleared credential was still stored")
+	if err != nil || config.Key != "" || config.Enabled {
+		t.Fatal("clear must remove the key and disable the provider")
+	}
+
+	if w := save("virustotal", `{"revision":0,"enabled":true,"account_id":"synthetic-user"}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("account-only save status=%d, want 400", w.Code)
+	}
+	legacy, err := s.cyberspace.updatedConfig("virustotal", cyberspaceConfig{}, cyberspaceConfigUpdate{
+		Enabled: true, AccountID: "synthetic-user",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy.Enabled = true
+	if written, err := s.cyberspace.write("virustotal", "", legacy); err != nil || !written {
+		t.Fatal("could not seed the legacy user-ID-only configuration")
+	}
+	config, _, err = restarted.read("virustotal")
+	if err != nil || config.Enabled {
+		t.Fatal("legacy row without a key must be treated as disabled")
+	}
+	w = save("virustotal", `{"revision":1,"enabled":false,"api_key":"synthetic-credential"}`)
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &provider) != nil ||
+		!provider.Configured || !provider.AccountIDSet || provider.Enabled || strings.Contains(w.Body.String(), "synthetic-") {
+		t.Fatalf("adding a key did not complete the old configuration securely; status=%d", w.Code)
+	}
+	config, _, err = restarted.read("virustotal")
+	if err != nil || config.Account != legacy.Account {
+		t.Fatal("adding the key changed the saved user ID")
+	}
+
+	if w := save("chaos", `{"revision":1,"enabled":true}`); w.Code != http.StatusOK {
+		t.Fatalf("enabling a configured provider got status=%d", w.Code)
+	}
+	probeStarted := make(chan context.Context, 1)
+	s.cyberspace.client.Transport = cyberspaceRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		probeStarted <- req.Context()
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	})
+	probeDone := make(chan error, 1)
+	go func() {
+		p, _ := cyberspaceProviderByID("chaos")
+		probeDone <- s.testAndRecordCyberspaceProvider(s.cyberspace, p)
+	}()
+	var probeContext context.Context
+	select {
+	case probeContext = <-probeStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("enabled provider did not reach the mocked transport")
+	}
+	if w := save("chaos", `{"revision":2,"enabled":false}`); w.Code != http.StatusOK {
+		t.Fatalf("disabling during a test got status=%d", w.Code)
+	}
+	if !errors.Is(probeContext.Err(), context.Canceled) {
+		t.Fatal("disabling did not cancel the request")
+	}
+	select {
+	case err := <-probeDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("canceled test did not return")
+	}
+	config, _, err = restarted.read("chaos")
+	if err != nil || config.Enabled || config.Test != nil || config.Revision != 3 {
+		t.Fatal("disabled state or test result did not persist correctly")
+	}
+	key, _, err = restarted.openCredentials("chaos", config)
+	if err != nil || key != "synthetic-disabled" {
+		t.Fatal("disabling changed the saved credential")
 	}
 }

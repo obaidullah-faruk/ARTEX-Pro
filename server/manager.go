@@ -940,6 +940,10 @@ func (m *Manager) CreateTask(description, goal string, llmProfileID *int64, time
 }
 
 func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.TaskCreateOptions) (*Task, error) {
+	// Keep the nil list for tasks saved before explicit provider selection was introduced.
+	if opts.CyberspaceProviderIDs == nil {
+		opts.CyberspaceProviderIDs = []string{}
+	}
 	if len(opts.CompanyIDs) > 0 {
 		m.companyMu.Lock()
 		defer m.companyMu.Unlock()

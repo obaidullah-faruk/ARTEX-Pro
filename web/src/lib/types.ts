@@ -373,7 +373,7 @@ export interface TaskScopeRow {
   domain?: string;
   net?: string;
   value?: string;
-  source: "auto" | "agent" | "manual";
+  source: "auto" | "agent" | "manual" | "cyberspace";
   reason?: string;
 }
 
@@ -930,6 +930,57 @@ export interface TrafficHost {
 }
 
 // ---- App settings (runtime toggles) ----
+type CyberspacePreviewProvider = { id: string; name: string; lookup_ready: boolean };
+
+export type CyberspaceAssetPreview = (
+  | { domain: string; ip?: never; certificate_provider?: never }
+  | { ip: string; domain?: never; certificate_provider?: CyberspacePreviewProvider }
+) & {
+  providers: CyberspacePreviewProvider[];
+};
+
+export interface CyberspaceAssetObservation {
+  provider: string;
+  status: "observed" | "no_record" | "unverified";
+  reason?: string;
+  count?: number;
+  observed_at?: string;
+  queried_at: string;
+  evidence_receipt?: string;
+}
+
+export interface CyberspaceTaskEvidence extends Omit<CyberspaceAssetObservation, "evidence_receipt"> {
+  id: string;
+  asset_id: number;
+  asset: string;
+  kind: "domain" | "ip" | "certificate";
+  provider_id: string;
+}
+
+export interface CyberspaceCitedText {
+  text: string;
+  evidence_ids: string[];
+}
+
+export interface CyberspaceTaskReview {
+  id: string;
+  created_at: string;
+  evidence_ids: string[];
+  previous_id?: string;
+  new_evidence_ids: string[];
+  facts?: CyberspaceCitedText[];
+  result: {
+    conclusions: CyberspaceCitedText[];
+    conflicts: CyberspaceCitedText[] | null;
+    gaps: CyberspaceCitedText[] | null;
+    next: {
+      kind: "corroborate" | "review_ownership" | "review_observed_at";
+      evidence_id: string;
+    } | null;
+    change: CyberspaceCitedText | null;
+  };
+}
+
 export interface CyberspaceSearchProvider {
   id: string;
   name: string;
@@ -940,6 +991,9 @@ export interface CyberspaceSearchProvider {
   account_id_set: boolean;
   email_set: boolean;
   enabled: boolean;
+  asset_lookup_supported: boolean;
+  subdomain_discovery_supported: boolean;
+  discovery_capabilities: string[];
   revision: number;
   test?: {
     status: "passed" | "failed" | "unverified";

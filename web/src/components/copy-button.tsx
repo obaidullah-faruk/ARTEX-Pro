@@ -38,9 +38,9 @@ export function CopyButton({
     };
   }, []);
 
-  async function handleCopy() {
+  async function handleCopy(event: React.MouseEvent<HTMLButtonElement>) {
     if (!text) return;
-    const ok = await copyText(text);
+    const ok = await copyText(text, event.currentTarget);
     if (ok) {
       setCopied(true);
       toast.success(successMessage);
@@ -52,14 +52,7 @@ export function CopyButton({
   }
 
   return (
-    <Button
-      type="button"
-      size={size}
-      variant={variant}
-      className={cn(className)}
-      disabled={!text}
-      onClick={handleCopy}
-    >
+    <Button type="button" size={size} variant={variant} className={cn(className)} disabled={!text} onClick={handleCopy}>
       {copied ? <CheckIcon /> : <CopyIcon />}
       {label}
     </Button>

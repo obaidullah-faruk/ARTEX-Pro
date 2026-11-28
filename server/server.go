@@ -55,7 +55,8 @@ type Server struct {
 	jwtKeyPath   string
 	authChangeMu sync.RWMutex
 
-	cyberspace *cyberspaceSearch
+	cyberspace      *cyberspaceSearch
+	evidenceReviews sync.Map
 
 	// concMu serializes concurrency-cap decisions (admission + reconcile) so a
 	// scheduler tick and an HTTP settings change / task creation can't both count
@@ -740,6 +741,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/asset-refs", s.taskAssetRefs)
 	mux.HandleFunc("POST /api/tasks/{id}/assets", s.attachTaskAssets)
 	mux.HandleFunc("DELETE /api/tasks/{id}/assets/{assetID}", s.detachTaskAsset)
+	mux.HandleFunc("GET /api/tasks/{id}/assets/{assetID}/cyberspace-preview", s.previewCyberspaceAsset)
+	mux.HandleFunc("POST /api/tasks/{id}/assets/{assetID}/cyberspace-observation", s.lookupCyberspaceAsset)
+	mux.HandleFunc("GET /api/tasks/{id}/cyberspace-evidence", s.listCyberspaceEvidence)
+	mux.HandleFunc("POST /api/tasks/{id}/cyberspace-evidence", s.saveCyberspaceEvidence)
+	mux.HandleFunc("POST /api/tasks/{id}/cyberspace-review", s.runCyberspaceReview)
 	mux.HandleFunc("GET /api/tasks/{id}/intent-assets", s.taskIntentAssets)
 
 	// 工作空间文件管理器（针对 workDir）
@@ -1540,14 +1546,19 @@ type createTaskReq struct {
 	SeedFirstIntent      *bool    `json:"seed_first_intent,omitempty"` // 创建时直接下发一条种子意图(内容=描述+目标),让 worker 免等首轮 planner 直接开跑;省略/null=默认关闭,走标准先规划再执行。显式传 true 才开(CTF 常一 work 解决时可省掉开跑前的 planner 轮)。
 	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // 资产覆盖度功能;省略/null=默认开(true)。false=关闭覆盖度计算/展示/自动累积范围+隐藏 add_task_scope/list_untested_assets。company 关联不受影响。
 	// InterceptRules 任务级资产拦截/允许规则(创建时录入,存 task_intercept_rules,不进全局表)。
-	InterceptRules []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
-	RunWindow      *db.TaskRunWindow      `json:"run_window,omitempty"`
+	InterceptRules        []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
+	RunWindow             *db.TaskRunWindow      `json:"run_window,omitempty"`
+	CyberspaceProviderIDs []string               `json:"cyberspace_provider_ids"`
 }
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	var req createTaskReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	if !validTaskCyberspaceProviderIDs(req.CyberspaceProviderIDs) {
+		writeErr(w, http.StatusBadRequest, "任务搜索引擎选项无效或重复")
 		return
 	}
 	window, err := db.ValidateTaskRunWindow(req.RunWindow)
@@ -1606,9 +1617,10 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
-		CoverageEnabled: req.CoverageEnabled,
-		InterceptRules:  interceptRules,
-		RunWindow:       window,
+		CoverageEnabled:       req.CoverageEnabled,
+		InterceptRules:        interceptRules,
+		RunWindow:             window,
+		CyberspaceProviderIDs: req.CyberspaceProviderIDs,
 	})
 	if err != nil {
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {

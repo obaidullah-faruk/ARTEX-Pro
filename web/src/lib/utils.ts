@@ -48,7 +48,7 @@ export function radixOverlayWasOpenAtPointerDown(): boolean {
 // copyText 把文本写入剪贴板,返回是否成功。
 // 背景:navigator.clipboard 仅在安全上下文(HTTPS / localhost)可用;通过 IP + HTTP
 // 访问时它为 undefined,此时降级到 execCommand("copy")。
-export async function copyText(text: string): Promise<boolean> {
+export async function copyText(text: string, anchor: Element | null = document.activeElement): Promise<boolean> {
   if (navigator.clipboard && window.isSecureContext) {
     try {
       await navigator.clipboard.writeText(text);
@@ -57,20 +57,25 @@ export async function copyText(text: string): Promise<boolean> {
       // 继续走降级方案
     }
   }
+  const previousFocus = document.activeElement;
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.readOnly = true;
+  textarea.style.position = "fixed";
+  textarea.style.left = "-9999px";
+  textarea.style.top = "0";
+  // 对话框会限制焦点，临时文本框需要放在同一对话框内才能选中文本。
+  const container = anchor?.closest('[role="dialog"], [role="alertdialog"]') ?? document.body;
+  container.appendChild(textarea);
   try {
-    const textarea = document.createElement("textarea");
-    textarea.value = text;
-    textarea.style.position = "fixed";
-    textarea.style.left = "-9999px";
-    textarea.style.top = "0";
-    document.body.appendChild(textarea);
-    textarea.focus();
+    textarea.focus({ preventScroll: true });
     textarea.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(textarea);
-    return ok;
+    return document.execCommand("copy");
   } catch {
     return false;
+  } finally {
+    textarea.remove();
+    if (previousFocus instanceof HTMLElement) previousFocus.focus({ preventScroll: true });
   }
 }
 

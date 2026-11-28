@@ -126,6 +126,7 @@ import type {
   AssetInterceptRuleInput,
   ChatAttachment,
   Company,
+  CyberspaceSearchProvider,
   DeleteTaskOptions,
   DeleteTaskResult,
   LLMProfile,
@@ -3097,6 +3098,9 @@ function CreateTaskSheet({
   const [companies, setCompanies] = React.useState<Company[]>([]);
   const [sourceTaskIDs, setSourceTaskIDs] = React.useState<string[]>([]);
   const [companyIDs, setCompanyIDs] = React.useState<number[]>([]);
+  const [cyberspaceProviders, setCyberspaceProviders] = React.useState<CyberspaceSearchProvider[] | null>(null);
+  const [cyberspaceProviderIDs, setCyberspaceProviderIDs] = React.useState<string[]>([]);
+  const [cyberspaceProviderError, setCyberspaceProviderError] = React.useState(false);
   const [llmProfileIDs, setLLMProfileIDs] = React.useState<string[]>([]);
   const [creating, setCreating] = React.useState(false);
   const [timeoutMin, setTimeoutMin] = React.useState(""); // 任务级超时(分钟);空/0 = 不限时
@@ -3124,6 +3128,22 @@ function CreateTaskSheet({
       .then(setCompanies)
       .catch(() => setCompanies([]));
   }, []);
+
+  React.useEffect(() => {
+    if (!open) return;
+    let active = true;
+    api
+      .cyberspaceSearchProviders()
+      .then((providers) => {
+        if (active) setCyberspaceProviders(providers);
+      })
+      .catch(() => {
+        if (active) setCyberspaceProviderError(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [open]);
 
   // pickFiles uploads the chosen files into this draft's staging dir and appends their
   // absolute paths to the description; the task's agents open them by path via Read/Bash.
@@ -3175,6 +3195,7 @@ function CreateTaskSheet({
         llmProfileIds: llmProfileIDs.map(Number),
         sourceTaskIds: sourceTaskIDs,
         companyIds: companyIDs,
+        cyberspaceProviderIDs,
         timeoutSeconds: timeoutSec,
         seedFirstIntent,
         runWindow: runWindowEnabled ? runWindow : undefined,
@@ -3212,7 +3233,17 @@ function CreateTaskSheet({
   }
 
   return (
-    <Sheet open={open} onOpenChange={setOpen}>
+    <Sheet
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (nextOpen) {
+          setCyberspaceProviders(null);
+          setCyberspaceProviderIDs([]);
+          setCyberspaceProviderError(false);
+        }
+        setOpen(nextOpen);
+      }}
+    >
       <SheetTrigger asChild>
         <Button size="sm">
           <PlusIcon /> 新建任务
@@ -3357,6 +3388,71 @@ function CreateTaskSheet({
               />
               <FieldDescription>按列表顺序故障转移；第一项为当前配置，仅在明确额度不足时切换下一项。</FieldDescription>
             </Field>
+
+            <FieldSet className="gap-3">
+              <FieldLegend variant="label">网络空间搜索引擎（红队专项）</FieldLegend>
+              <FieldDescription className="text-destructive">
+                勾选后，任务会排入专项 Work 意图；Worker 加载红队专项 Skill 后，调用 Go
+                后端按所选引擎的能力查询被动索引。结果可通过子域名、ICP备案主体、证书持有者组织等关系扩展到靶标单位的其他域名；只有归属证据明确的域名才会登记并创建测试意图。共享
+                IP、CDN、CNAME、证书颁发者等关联线索不会单独作为归属证明，也不会据此自动测试。
+                所有候选仍需通过全局拦截、任务拦截和任务允许规则。查询会消耗供应商额度，后续 Worker 测试会消耗任务的 LLM
+                Token。请确认授权范围后按需勾选。
+              </FieldDescription>
+              <FieldDescription>
+                每次搜索最多返回 100 条（VirusTotal 子域查询最多 40 条），本任务最多登记 500 个唯一域名。当前 FOFA 支持
+                ICP 与证书持有者组织关系扩展；其他来源按其已实现能力执行。
+              </FieldDescription>
+              {cyberspaceProviders === null && (
+                <FieldDescription>
+                  {cyberspaceProviderError
+                    ? "无法读取搜索引擎选项。提交后，此任务不使用搜索引擎。"
+                    : "正在读取搜索引擎选项…"}
+                </FieldDescription>
+              )}
+              {cyberspaceProviders?.length === 0 && <FieldDescription>暂无搜索引擎供应商。</FieldDescription>}
+              {cyberspaceProviders && cyberspaceProviders.length > 0 && (
+                <div className="grid gap-2 sm:grid-cols-2">
+                  {cyberspaceProviders.map((provider) => (
+                    <label
+                      key={provider.id}
+                      htmlFor={`task-cyberspace-${provider.id}`}
+                      className="flex items-center gap-2 rounded-md border px-3 py-2 text-sm"
+                    >
+                      <Checkbox
+                        id={`task-cyberspace-${provider.id}`}
+                        checked={cyberspaceProviderIDs.includes(provider.id)}
+                        disabled={
+                          (!provider.asset_lookup_supported && !provider.subdomain_discovery_supported) ||
+                          !provider.enabled ||
+                          creating
+                        }
+                        onCheckedChange={(checked) =>
+                          setCyberspaceProviderIDs((ids) =>
+                            checked === true ? [...ids, provider.id] : ids.filter((id) => id !== provider.id),
+                          )
+                        }
+                      />
+                      <span className="flex flex-wrap items-baseline gap-x-2">
+                        <span>{provider.name}</span>
+                        {!provider.asset_lookup_supported && !provider.subdomain_discovery_supported && (
+                          <span className="text-muted-foreground text-xs">仅连接测试</span>
+                        )}
+                        {provider.discovery_capabilities?.length > 0 && (
+                          <span className="text-muted-foreground text-xs">
+                            自动发现：{provider.discovery_capabilities.join(" / ")}
+                          </span>
+                        )}
+                        {!provider.enabled && (
+                          <span className="text-muted-foreground text-xs">
+                            {provider.configured ? "已停用" : "未配置"}
+                          </span>
+                        )}
+                      </span>
+                    </label>
+                  ))}
+                </div>
+              )}
+            </FieldSet>
 
             <Field>
               <Label htmlFor="enable-run-window" className="flex items-center gap-2">

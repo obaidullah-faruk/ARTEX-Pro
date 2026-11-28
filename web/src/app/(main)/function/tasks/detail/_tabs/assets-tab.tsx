@@ -5,6 +5,7 @@ import * as React from "react";
 import {
   ChevronLeftIcon,
   ChevronRightIcon,
+  ClipboardListIcon,
   GlobeIcon,
   KeyRoundIcon,
   LayoutTemplateIcon,
@@ -12,6 +13,7 @@ import {
   type LucideIcon,
   NetworkIcon,
   PlusIcon,
+  SearchIcon,
   SmartphoneIcon,
   Trash2Icon,
 } from "lucide-react";
@@ -41,8 +43,11 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { api } from "@/lib/api";
 import { parseCompanyScopeText } from "@/lib/company-scope";
 import { taskAssetSourceLabel } from "@/lib/task-assets";
-import type { Asset, NewAssetType } from "@/lib/types";
+import type { Asset, CyberspaceTaskEvidence, NewAssetType } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
+import { CyberspaceEvidenceReview, maxSelectedEvidence } from "./cyberspace-evidence-review";
+import { CyberspaceObservationPreview } from "./cyberspace-observation-preview";
 
 const PAGE_SIZES = [25, 50, 100, 200];
 
@@ -352,6 +357,11 @@ export function AssetsTab({ taskId }: { taskId: string }) {
   const [dslError, setDslError] = React.useState("");
   const [refreshKey, setRefreshKey] = React.useState(0);
   const [addOpen, setAddOpen] = React.useState(false);
+  const [previewAsset, setPreviewAsset] = React.useState<{ id: number; isIP: boolean; certificate?: boolean } | null>(
+    null,
+  );
+  const [evidenceOpen, setEvidenceOpen] = React.useState(false);
+  const [selectedEvidence, setSelectedEvidence] = React.useState<string[]>([]);
   const [removeTarget, setRemoveTarget] = React.useState<Asset | null>(null);
   const [removing, setRemoving] = React.useState(false);
   const assetsRequestRef = React.useRef(0);
@@ -460,6 +470,27 @@ export function AssetsTab({ taskId }: { taskId: string }) {
     </Button>
   );
 
+  const observationActions = (asset: Asset) => (
+    <div className="flex w-max items-center">
+      <Button
+        variant="ghost"
+        size="icon-sm"
+        onClick={() => setPreviewAsset({ id: asset.id, isIP: asset.type === "ip" })}
+        aria-label={`预览${asset.type === "ip" ? " IP" : "域名"} ${assetLabel(asset)} 的核验范围`}
+        title={asset.type === "ip" ? "IP 核验预览" : "域名核验预览"}
+      >
+        <SearchIcon />
+      </Button>
+      {removeButton(asset)}
+    </div>
+  );
+
+  function addEvidence(item: CyberspaceTaskEvidence) {
+    setSelectedEvidence((ids) =>
+      ids.includes(item.id) || ids.length >= maxSelectedEvidence ? ids : [...ids, item.id],
+    );
+  }
+
   const commonCardProps = { loaded, onPage: setPage, onSize: setSize, page, size, total };
   const totalAll = TABS.reduce((sum, item) => sum + (counts[item.key] ?? 0), 0);
 
@@ -480,10 +511,16 @@ export function AssetsTab({ taskId }: { taskId: string }) {
           <h2 className="font-medium text-sm">测试资产</h2>
           <p className="text-muted-foreground text-xs">当前任务共关联 {totalAll} 项资产</p>
         </div>
-        <Button size="sm" onClick={() => setAddOpen(true)}>
-          <PlusIcon data-icon="inline-start" />
-          新增测试资产
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" variant="outline" onClick={() => setEvidenceOpen(true)}>
+            <ClipboardListIcon data-icon="inline-start" />
+            证据研判
+          </Button>
+          <Button size="sm" onClick={() => setAddOpen(true)}>
+            <PlusIcon data-icon="inline-start" />
+            新增测试资产
+          </Button>
+        </div>
       </div>
 
       <Tabs
@@ -514,7 +551,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
                 <TableCell>
                   <SourceCell asset={asset} />
                 </TableCell>
-                <TableCell className="w-16">{removeButton(asset)}</TableCell>
+                <TableCell className="w-20">{observationActions(asset)}</TableCell>
               </TableRow>
             ))}
           </AssetCard>
@@ -540,7 +577,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
                 <TableCell>
                   <SourceCell asset={asset} />
                 </TableCell>
-                <TableCell className="w-16">{removeButton(asset)}</TableCell>
+                <TableCell className="w-20">{observationActions(asset)}</TableCell>
               </TableRow>
             ))}
           </AssetCard>
@@ -559,7 +596,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
                 <TableCell>
                   <SourceCell asset={asset} />
                 </TableCell>
-                <TableCell className="w-16">{removeButton(asset)}</TableCell>
+                <TableCell className="w-20">{observationActions(asset)}</TableCell>
               </TableRow>
             ))}
           </AssetCard>
@@ -676,6 +713,37 @@ export function AssetsTab({ taskId }: { taskId: string }) {
       </Tabs>
 
       <AddTaskAssetsSheet onAttached={refresh} onOpenChange={setAddOpen} open={addOpen} taskId={taskId} />
+      {previewAsset && (
+        <CyberspaceObservationPreview
+          key={`${taskId}:${previewAsset.id}`}
+          assetId={previewAsset.id}
+          initialCertificateMode={previewAsset.certificate}
+          isIP={previewAsset.isIP}
+          onClose={() => setPreviewAsset(null)}
+          onEvidenceAdded={addEvidence}
+          onOpenEvidence={() => {
+            setPreviewAsset(null);
+            setEvidenceOpen(true);
+          }}
+          taskId={taskId}
+        />
+      )}
+      {evidenceOpen && (
+        <CyberspaceEvidenceReview
+          taskId={taskId}
+          selectedIDs={selectedEvidence}
+          onSelectionChange={setSelectedEvidence}
+          onClose={() => setEvidenceOpen(false)}
+          onOpenAsset={(item) => {
+            setEvidenceOpen(false);
+            setPreviewAsset({
+              id: item.asset_id,
+              isIP: item.kind !== "domain",
+              certificate: item.kind === "certificate",
+            });
+          }}
+        />
+      )}
 
       <AlertDialog open={Boolean(removeTarget)} onOpenChange={(open) => !open && !removing && setRemoveTarget(null)}>
         <AlertDialogContent>

@@ -28,8 +28,12 @@ import type {
   ConvTokenSummary,
   CoverageAssetRefs,
   CoverageGraphData,
+  CyberspaceAssetObservation,
+  CyberspaceAssetPreview,
   CyberspaceSearchConfig,
   CyberspaceSearchProvider,
+  CyberspaceTaskEvidence,
+  CyberspaceTaskReview,
   DailyTokenBucket,
   DeleteTaskOptions,
   DeleteTaskResult,
@@ -308,6 +312,7 @@ export const api = {
     llmProfileIds?: number[];
     sourceTaskIds?: string[];
     companyIds?: number[];
+    cyberspaceProviderIDs?: string[];
     timeoutSeconds?: number;
     seedFirstIntent?: boolean;
     planHeartbeatSeconds?: number;
@@ -323,6 +328,7 @@ export const api = {
       llm_profile_ids: input.llmProfileIds ?? [],
       source_task_ids: input.sourceTaskIds ?? [],
       company_ids: input.companyIds ?? [],
+      cyberspace_provider_ids: input.cyberspaceProviderIDs,
       timeout_seconds: input.timeoutSeconds ?? 0,
       seed_first_intent: input.seedFirstIntent ?? false,
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = 后端归一到默认 600(10min)
@@ -565,6 +571,25 @@ export const api = {
   registerTaskAssetScopes: (taskId: string, scope: CompanyScopeRule[]) =>
     post<TaskAssetScopeMutation>(`/tasks/${taskId}/assets`, { scope }),
   detachTaskAsset: (taskId: string, assetId: number) => del<{ detached: number }>(`/tasks/${taskId}/assets/${assetId}`),
+  taskCyberspacePreview: (taskId: string, assetId: number) =>
+    get<CyberspaceAssetPreview>(`/tasks/${encodeURIComponent(taskId)}/assets/${assetId}/cyberspace-preview`),
+  observeTaskAsset: (taskId: string, assetId: number, providerId: string, certificateSHA1?: string) =>
+    post<CyberspaceAssetObservation>(`/tasks/${encodeURIComponent(taskId)}/assets/${assetId}/cyberspace-observation`, {
+      provider_id: providerId,
+      certificate_sha1: certificateSHA1,
+      include_evidence_receipt: true,
+    }),
+  taskCyberspaceEvidence: (taskId: string) =>
+    get<{ evidence: CyberspaceTaskEvidence[]; reviews: CyberspaceTaskReview[] }>(
+      `/tasks/${encodeURIComponent(taskId)}/cyberspace-evidence`,
+    ),
+  saveTaskCyberspaceEvidence: (taskId: string, receipt: string) =>
+    post<CyberspaceTaskEvidence>(`/tasks/${encodeURIComponent(taskId)}/cyberspace-evidence`, { receipt }),
+  reviewTaskCyberspaceEvidence: (taskId: string, evidenceIds: string[], previousId?: string) =>
+    post<CyberspaceTaskReview>(`/tasks/${encodeURIComponent(taskId)}/cyberspace-review`, {
+      evidence_ids: evidenceIds,
+      previous_id: previousId,
+    }),
   taskIntentAssets: (taskId: string) =>
     get<{ assets: IntentAsset[] }>(`/tasks/${taskId}/intent-assets`).then((r) => arr(r.assets)),
 

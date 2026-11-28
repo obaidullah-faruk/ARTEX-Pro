@@ -77,6 +77,7 @@ const SCOPE_SOURCE_LABELS: Record<TaskScopeRow["source"], string> = {
   auto: "自动",
   agent: "Agent",
   manual: "手动",
+  cyberspace: "网络空间搜索引擎（红队专项）",
 };
 
 function StatCard({

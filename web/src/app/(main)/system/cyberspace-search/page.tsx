@@ -2,10 +2,9 @@
 
 import { useCallback, useEffect, useState } from "react";
 
-import { LoaderCircle, Play } from "lucide-react";
+import { Loader2Icon, PlugZapIcon } from "lucide-react";
 import { toast } from "sonner";
 
-import { CyberspaceSearchIcon } from "@/components/cyberspace-search-icon";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -19,27 +18,40 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import type { CyberspaceSearchProvider } from "@/lib/types";
 
+import { ProviderLogo } from "./_components/provider-logo";
+
 const reasons: Record<string, string> = {
   account_not_found: "找不到指定用户 ID",
-  account_required: "填写用户 ID 后才能验证",
+  account_required: "旧版测试结果，重新测试可仅用 API Key",
   access_denied: "账户权限或套餐不足",
+  connection_interrupted: "连接提前断开",
   credential_storage_error: "服务端无法解密凭据",
-  invalid_credential: "凭据无效或已过期",
+  dns_error: "容器无法解析供应商域名",
+  fixture_http_rejected: "供应商 HTTP 接口拒绝验证请求",
+  fixture_query_rejected: "供应商业务接口拒绝固定查询",
+  fixture_rejected: "供应商未接受固定测试数据",
+  hunter_plan_required: "当前套餐或 H Points 不满足 API 调用条件，请在 hunter.how 账户页核对",
+  hunter_request_restricted: "hunter.how 限制了当前 API 请求，未返回具体原因",
+  invalid_credential: "供应商拒绝鉴权（HTTP 401）",
   invalid_response: "供应商回包格式不符合预期",
   network_error: "无法连接供应商",
   probe_error: "连接测试无法启动",
-  probe_unavailable: "暂无独立的凭据验证方式",
+  probe_unavailable: "ARTEX 暂无此引擎的验证方式",
+  provider_auth_rejected: "供应商拒绝鉴权",
   provider_unavailable: "供应商服务异常",
-  rate_limited: "供应商限流或额度不足",
+  quota_rejected: "供应商因账号额度拒绝调用",
+  rate_limited: "请求频率或套餐额度受限",
   request_rejected: "供应商拒绝检查",
-  timeout: "等待供应商响应超时",
+  timeout: "连接供应商或等待响应超时",
+  tls_certificate_error: "供应商 TLS 证书校验失败",
+  tls_untrusted_certificate: "容器不信任连接的 TLS 证书颁发机构",
 };
 
 const timeFormat = new Intl.DateTimeFormat("zh-CN", {
@@ -50,28 +62,126 @@ const timeFormat = new Intl.DateTimeFormat("zh-CN", {
   minute: "2-digit",
 });
 
-function TestResult({ provider, testing }: { provider: CyberspaceSearchProvider; testing: boolean }) {
-  if (!provider.configured || !provider.enabled) {
-    return <span className="text-muted-foreground text-sm">已跳过</span>;
-  }
-  if (testing) return <span className="text-muted-foreground text-sm">测试中</span>;
-  if (!provider.test) return <span className="text-muted-foreground text-sm">尚未测试</span>;
+const testStatus = {
+  passed: { label: "通过", className: "border-emerald-500/50 text-emerald-700 dark:text-emerald-400" },
+  failed: { label: "失败", className: "border-destructive/50 text-destructive" },
+  unverified: { label: "未验证", className: "border-amber-500/50 text-amber-700 dark:text-amber-400" },
+};
 
-  const { status, reason, tested_at } = provider.test;
+function testPlaceholder(provider: CyberspaceSearchProvider, testing: boolean) {
+  if (!provider.configured || !provider.enabled) {
+    if (!provider.configured && provider.account_id_set) {
+      return `已跳过 · 已保存用户 ID，缺少 ${provider.credential}`;
+    }
+    return provider.configured ? "已跳过 · 已停用" : "已跳过";
+  }
+  return testing ? "测试中" : "尚未测试";
+}
+
+function TestResult({ provider, testing }: { provider: CyberspaceSearchProvider; testing: boolean }) {
+  const test = provider.configured && provider.enabled && !testing ? provider.test : undefined;
+  const status = test ? testStatus[test.status] : undefined;
   return (
-    <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-      {status === "passed" ? (
-        <Badge className="bg-emerald-500/10 text-emerald-700 dark:text-emerald-400">通过</Badge>
-      ) : (
-        <Badge variant={status === "failed" ? "destructive" : "outline"}>
-          {status === "failed" ? "失败" : "未验证"}
-        </Badge>
-      )}
-      {reason && <span className="text-muted-foreground text-xs">{reasons[reason] ?? "检查未完成"}</span>}
-      <time className="text-muted-foreground text-xs" dateTime={tested_at}>
-        {timeFormat.format(new Date(tested_at))}
-      </time>
+    <div className="space-y-1 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+        <div className="flex min-h-5 min-w-0 items-center gap-2">
+          <span className="shrink-0 text-muted-foreground">最近连接测试</span>
+          {status ? (
+            <Badge variant="outline" className={status.className}>
+              {status.label}
+            </Badge>
+          ) : (
+            <span className="min-w-0 text-muted-foreground">{testPlaceholder(provider, testing)}</span>
+          )}
+        </div>
+        {test && (
+          <time className="ml-auto shrink-0 text-muted-foreground tabular-nums" dateTime={test.tested_at}>
+            {timeFormat.format(new Date(test.tested_at))}
+          </time>
+        )}
+      </div>
+      {test?.reason && <p className="text-muted-foreground">{reasons[test.reason] ?? "检查未完成"}</p>}
     </div>
+  );
+}
+
+function ProviderCard({
+  provider,
+  testing,
+  switching,
+  onEdit,
+  onToggle,
+}: {
+  provider: CyberspaceSearchProvider;
+  testing: boolean;
+  switching: string | null;
+  onEdit: () => void;
+  onToggle: () => void;
+}) {
+  const toggleLabel = provider.enabled ? "停用" : "启用";
+  const pending = switching === provider.id;
+  return (
+    <li className="flex min-w-0">
+      <Card className="min-w-0 flex-1 gap-0 py-4 transition-shadow hover:ring-foreground/20">
+        <CardContent className="flex flex-1 flex-col gap-3 px-4">
+          <div className="flex min-w-0 items-start gap-3">
+            <ProviderLogo id={provider.id} />
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                <h2 className="font-medium text-sm">{provider.name}</h2>
+                <Badge
+                  variant="outline"
+                  className={
+                    provider.configured && provider.enabled
+                      ? "border-emerald-500/50 text-emerald-700 dark:text-emerald-400"
+                      : "border-muted-foreground/40 text-muted-foreground"
+                  }
+                >
+                  {provider.configured && provider.enabled && "已启用"}
+                  {provider.configured && !provider.enabled && "已配置 · 已停用"}
+                  {!provider.configured && "未配置"}
+                </Badge>
+              </div>
+              <p className="mt-0.5 flex flex-wrap gap-x-2 text-muted-foreground text-xs">
+                <span className="font-mono">{provider.credential}</span>
+                <span>
+                  {[
+                    provider.discovery_capabilities.length > 0 &&
+                      `自动发现：${provider.discovery_capabilities.join("、")}`,
+                    provider.asset_lookup_supported && "任务资产核验",
+                  ]
+                    .filter(Boolean)
+                    .join(" · ") || "仅连接测试"}
+                </span>
+              </p>
+            </div>
+          </div>
+          <TestResult provider={provider} testing={testing} />
+          <div className="mt-auto grid grid-cols-2 gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              aria-label={`配置 ${provider.name}`}
+              disabled={testing || Boolean(switching)}
+              onClick={onEdit}
+            >
+              配置
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              aria-label={`${toggleLabel} ${provider.name}`}
+              aria-busy={pending}
+              disabled={!provider.configured || Boolean(switching) || (testing && !provider.enabled)}
+              onClick={onToggle}
+            >
+              {pending && <Loader2Icon className="animate-spin" />}
+              {toggleLabel}
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+    </li>
   );
 }
 
@@ -84,21 +194,25 @@ function ProviderEditor({
   onClose: () => void;
   onSaved: (provider: CyberspaceSearchProvider) => void;
 }) {
-  const [enabled, setEnabled] = useState(provider.enabled);
   const [key, setKey] = useState("");
   const [account, setAccount] = useState("");
   const [email, setEmail] = useState("");
   const [removeEmail, setRemoveEmail] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const credentialRequired = !provider.configured;
 
   async function save(clear = false) {
+    if (!clear && credentialRequired && !key.trim()) {
+      setError(`请先填写 ${provider.credential}`);
+      return;
+    }
     setSaving(true);
     setError("");
     try {
       const updated = await api.saveCyberspaceSearchProvider(provider.id, {
         revision: provider.revision,
-        enabled,
+        enabled: provider.enabled,
         ...(clear
           ? { clear: true }
           : {
@@ -123,7 +237,10 @@ function ProviderEditor({
     <Sheet open onOpenChange={(open) => !open && !saving && onClose()}>
       <SheetContent className="w-full sm:max-w-md">
         <SheetHeader>
-          <SheetTitle>{provider.name}</SheetTitle>
+          <SheetTitle className="flex items-center gap-2">
+            <ProviderLogo id={provider.id} />
+            {provider.name}
+          </SheetTitle>
           <SheetDescription>凭据保存后隐藏。留空保留已保存的值。</SheetDescription>
         </SheetHeader>
         <form
@@ -133,18 +250,22 @@ function ProviderEditor({
             void save();
           }}
         >
-          <div className="flex items-center justify-between rounded-lg border px-3 py-2.5">
-            <Label htmlFor="cyberspace-enabled">启用连接测试</Label>
-            <Switch id="cyberspace-enabled" checked={enabled} disabled={saving} onCheckedChange={setEnabled} />
-          </div>
           <div className="space-y-2">
-            <Label htmlFor="cyberspace-key">{provider.credential}</Label>
+            <div className="flex items-center gap-2">
+              <Label htmlFor="cyberspace-key">{provider.credential}</Label>
+              {credentialRequired && (
+                <span className="text-muted-foreground text-xs" aria-hidden="true">
+                  必填
+                </span>
+              )}
+            </div>
             <Input
               id="cyberspace-key"
               type="password"
               autoComplete="new-password"
               maxLength={2048}
               disabled={saving}
+              aria-required={credentialRequired}
               value={key}
               onChange={(event) => setKey(event.target.value)}
               placeholder={provider.configured ? "已配置，填写新值可替换" : "输入凭据"}
@@ -186,7 +307,7 @@ function ProviderEditor({
           )}
           {provider.needs_account_id && (
             <div className="space-y-2">
-              <Label htmlFor="cyberspace-account">用户 ID（连接测试选填）</Label>
+              <Label htmlFor="cyberspace-account">用户 ID（选填）</Label>
               <Input
                 id="cyberspace-account"
                 type="password"
@@ -195,9 +316,9 @@ function ProviderEditor({
                 disabled={saving}
                 value={account}
                 onChange={(event) => setAccount(event.target.value)}
-                placeholder={provider.account_id_set ? "已配置，填写新值可替换" : "用于验证账户，可稍后配置"}
+                placeholder={provider.account_id_set ? "已配置，填写新值可替换" : "可留空"}
               />
-              <p className="text-muted-foreground text-xs">填写 VirusTotal 账户的用户 ID。</p>
+              <p className="text-muted-foreground text-xs">未保存用户 ID 时，使用固定示例验证 API Key。</p>
             </div>
           )}
           {error && (
@@ -217,7 +338,7 @@ function ProviderEditor({
                   <AlertDialogContent>
                     <AlertDialogHeader>
                       <AlertDialogTitle>清除 {provider.name} 的凭据</AlertDialogTitle>
-                      <AlertDialogDescription>清除后，批量测试将跳过此引擎。</AlertDialogDescription>
+                      <AlertDialogDescription>清除凭据后，此引擎将停用。</AlertDialogDescription>
                     </AlertDialogHeader>
                     <AlertDialogFooter>
                       <AlertDialogCancel>取消</AlertDialogCancel>
@@ -242,20 +363,30 @@ export default function CyberspaceSearchPage() {
   const [editor, setEditor] = useState<CyberspaceSearchProvider | null>(null);
   const [loading, setLoading] = useState(true);
   const [testing, setTesting] = useState(false);
+  const [switching, setSwitching] = useState<string | null>(null);
   const [error, setError] = useState("");
-  const configured = providers.filter((provider) => provider.configured && provider.enabled).length;
+  const hasEnabledProvider = providers.some((provider) => provider.configured && provider.enabled);
+
+  const mergeProviders = useCallback((next: CyberspaceSearchProvider[]) => {
+    setProviders((current) =>
+      next.map(
+        (provider) =>
+          current.find(({ id, revision }) => id === provider.id && revision > provider.revision) ?? provider,
+      ),
+    );
+  }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
     setError("");
     try {
-      setProviders(await api.cyberspaceSearchProviders());
+      mergeProviders(await api.cyberspaceSearchProviders());
     } catch (err) {
       setError(err instanceof Error ? err.message : "读取配置失败");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [mergeProviders]);
 
   useEffect(() => {
     void load();
@@ -264,7 +395,7 @@ export default function CyberspaceSearchPage() {
   async function testAll() {
     setTesting(true);
     try {
-      setProviders(await api.testCyberspaceSearchProviders());
+      mergeProviders(await api.testCyberspaceSearchProviders());
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "连接测试失败");
       await load();
@@ -273,21 +404,44 @@ export default function CyberspaceSearchPage() {
     }
   }
 
+  function updateProvider(updated: CyberspaceSearchProvider) {
+    setProviders((current) => current.map((provider) => (provider.id === updated.id ? updated : provider)));
+  }
+
+  async function toggleProvider(provider: CyberspaceSearchProvider) {
+    setSwitching(provider.id);
+    try {
+      const updated = await api.saveCyberspaceSearchProvider(provider.id, {
+        revision: provider.revision,
+        enabled: !provider.enabled,
+      });
+      updateProvider(updated);
+      toast.success(updated.enabled ? `已启用 ${provider.name}` : `已停用 ${provider.name}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "启停操作失败");
+      await load();
+    } finally {
+      setSwitching(null);
+    }
+  }
+
   return (
-    <div className="w-full max-w-5xl space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
-          <div className="grid size-11 shrink-0 place-items-center rounded-xl bg-indigo-500/10 text-indigo-700 dark:text-indigo-300">
-            <CyberspaceSearchIcon className="size-6" aria-hidden="true" />
-          </div>
-          <div>
-            <h1 className="font-semibold text-xl tracking-tight">网络空间搜索引擎</h1>
-            <p className="text-muted-foreground text-sm">连接测试只检查供应商账户，不发送任务资产。</p>
-          </div>
+    <div className="flex flex-1 flex-col gap-4 md:gap-6">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="font-semibold text-xl tracking-tight">网络空间搜索引擎（红队专项）</h1>
+          <p className="text-muted-foreground text-sm">
+            仅测试已启用的引擎。测试使用账户接口或固定数据，可能消耗额度，不发送任务资产。
+          </p>
         </div>
-        <Button onClick={() => void testAll()} disabled={loading || testing || !configured || Boolean(error)}>
-          {testing ? <LoaderCircle className="size-4 animate-spin" /> : <Play className="size-4" />}
-          {testing ? `正在测试 ${configured} 家` : "测试全部"}
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => void testAll()}
+          disabled={loading || testing || Boolean(switching) || !hasEnabledProvider || Boolean(error)}
+        >
+          {testing ? <Loader2Icon className="animate-spin" /> : <PlugZapIcon />}
+          {testing ? "正在测试" : "测试全部"}
         </Button>
       </div>
 
@@ -303,42 +457,23 @@ export default function CyberspaceSearchPage() {
           )}
         </div>
       ) : (
-        <div className="overflow-hidden rounded-xl border bg-card">
-          <div className="hidden grid-cols-[minmax(0,1.1fr)_minmax(0,.7fr)_minmax(0,1.7fr)_auto] items-center gap-4 bg-muted/50 px-4 py-2.5 font-medium text-muted-foreground text-xs md:grid">
-            <span>搜索引擎</span>
-            <span>配置状态</span>
-            <span>最近测试</span>
-            <span className="w-14 text-center">操作</span>
-          </div>
-          <ul className="divide-y border-t" aria-live="polite" aria-busy={testing}>
-            {providers.map((provider) => (
-              <li
-                key={provider.id}
-                className="grid grid-cols-[1fr_auto] items-center gap-x-3 gap-y-2 px-4 py-3 md:grid-cols-[minmax(0,1.1fr)_minmax(0,.7fr)_minmax(0,1.7fr)_auto] md:gap-4"
-              >
-                <span className="font-medium text-sm">{provider.name}</span>
-                <Badge variant="secondary" className="row-start-2 md:row-auto">
-                  {provider.configured && provider.enabled && "已配置"}
-                  {provider.configured && !provider.enabled && "已停用"}
-                  {!provider.configured && "未配置"}
-                </Badge>
-                <div className="col-span-2 md:col-span-1">
-                  <TestResult provider={provider} testing={testing} />
-                </div>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="col-start-2 row-start-1 w-14 md:col-start-auto md:row-start-auto"
-                  aria-label={`配置 ${provider.name}`}
-                  disabled={testing}
-                  onClick={() => setEditor(provider)}
-                >
-                  配置
-                </Button>
-              </li>
-            ))}
-          </ul>
-        </div>
+        <ul
+          className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3"
+          aria-label="搜索引擎配置"
+          aria-live="polite"
+          aria-busy={testing}
+        >
+          {providers.map((provider) => (
+            <ProviderCard
+              key={provider.id}
+              provider={provider}
+              testing={testing}
+              switching={switching}
+              onEdit={() => setEditor(provider)}
+              onToggle={() => void toggleProvider(provider)}
+            />
+          ))}
+        </ul>
       )}
 
       {editor && (
@@ -347,7 +482,7 @@ export default function CyberspaceSearchPage() {
           provider={editor}
           onClose={() => setEditor(null)}
           onSaved={(updated) => {
-            setProviders((current) => current.map((provider) => (provider.id === updated.id ? updated : provider)));
+            updateProvider(updated);
             setEditor(null);
           }}
         />

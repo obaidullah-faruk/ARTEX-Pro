@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,11 +18,14 @@ import (
 )
 
 type cyberspaceSearch struct {
-	db      *db.DB
-	keyPath string
-	client  *http.Client
-	mu      sync.Mutex
-	batch   *cyberspaceBatch
+	db                 *db.DB
+	keyPath            string
+	client             *http.Client
+	mu                 sync.Mutex
+	batch              *cyberspaceBatch
+	activeProbes       map[string]context.CancelFunc
+	activeAssetLookups map[string]context.CancelFunc
+	activeDiscoveries  map[string]map[string]context.CancelFunc
 }
 
 type cyberspaceBatch struct {
@@ -36,25 +40,29 @@ type cyberspaceTest struct {
 }
 
 type cyberspaceConfig struct {
-	Enabled  bool            `json:"enabled"`
-	Revision uint64          `json:"revision"`
-	Key      string          `json:"encrypted_key,omitempty"`
-	Account  string          `json:"encrypted_account,omitempty"`
-	Test     *cyberspaceTest `json:"test,omitempty"`
+	Enabled       bool                    `json:"enabled"`
+	Revision      uint64                  `json:"revision"`
+	Key           string                  `json:"encrypted_key,omitempty"`
+	Account       string                  `json:"encrypted_account,omitempty"`
+	Test          *cyberspaceTest         `json:"test,omitempty"`
+	ZoomEyeRegion cyberspaceZoomEyeRegion `json:"zoomeye_region,omitempty"`
 }
 
 type cyberspaceProviderDTO struct {
-	ID             string          `json:"id"`
-	Name           string          `json:"name"`
-	Credential     string          `json:"credential"`
-	NeedsAccountID bool            `json:"needs_account_id"`
-	SupportsEmail  bool            `json:"supports_email"`
-	Configured     bool            `json:"configured"`
-	AccountIDSet   bool            `json:"account_id_set"`
-	EmailSet       bool            `json:"email_set"`
-	Enabled        bool            `json:"enabled"`
-	Revision       uint64          `json:"revision"`
-	Test           *cyberspaceTest `json:"test,omitempty"`
+	ID                          string          `json:"id"`
+	Name                        string          `json:"name"`
+	Credential                  string          `json:"credential"`
+	NeedsAccountID              bool            `json:"needs_account_id"`
+	SupportsEmail               bool            `json:"supports_email"`
+	Configured                  bool            `json:"configured"`
+	AccountIDSet                bool            `json:"account_id_set"`
+	EmailSet                    bool            `json:"email_set"`
+	Enabled                     bool            `json:"enabled"`
+	AssetLookupSupported        bool            `json:"asset_lookup_supported"`
+	SubdomainDiscoverySupported bool            `json:"subdomain_discovery_supported"`
+	DiscoveryCapabilities       []string        `json:"discovery_capabilities"`
+	Revision                    uint64          `json:"revision"`
+	Test                        *cyberspaceTest `json:"test,omitempty"`
 }
 
 type cyberspaceConfigUpdate struct {
@@ -71,6 +79,9 @@ var cyberspaceAccountID = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._@-]{0,127
 func newCyberspaceSearch(pg *db.DB, dataDir string) *cyberspaceSearch {
 	return &cyberspaceSearch{
 		db: pg, keyPath: filepath.Join(dataDir, "cyberspace-search.key"), client: newCyberspaceProbeClient(),
+		activeProbes:       make(map[string]context.CancelFunc),
+		activeAssetLookups: make(map[string]context.CancelFunc),
+		activeDiscoveries:  make(map[string]map[string]context.CancelFunc),
 	}
 }
 
@@ -79,7 +90,10 @@ func (p cyberspaceProvider) dto(config cyberspaceConfig) cyberspaceProviderDTO {
 		ID: p.id, Name: p.name, Credential: p.credential, NeedsAccountID: p.accountID, SupportsEmail: p.email,
 		Configured: config.Key != "", AccountIDSet: p.accountID && config.Account != "",
 		EmailSet: p.email && config.Account != "", Enabled: config.Enabled,
-		Revision: config.Revision, Test: config.Test,
+		AssetLookupSupported:        cyberspaceDomainLookupBase[p.id] != "",
+		SubdomainDiscoverySupported: cyberspaceSubdomainDiscoverySupported(p.id),
+		DiscoveryCapabilities:       cyberspaceDiscoveryCapabilities(p.id),
+		Revision:                    config.Revision, Test: config.Test,
 	}
 }
 
@@ -88,12 +102,12 @@ func (c *cyberspaceSearch) read(id string) (config cyberspaceConfig, raw string,
 	if err != nil {
 		return config, "", err
 	}
-	config.Enabled = true
 	if exists {
 		if raw == "" || json.Unmarshal([]byte(raw), &config) != nil || config.Revision == 0 {
 			return config, "", fmt.Errorf("invalid cyberspace search configuration")
 		}
 	}
+	config.Enabled = config.Enabled && config.Key != ""
 	return config, raw, nil
 }
 
@@ -115,6 +129,20 @@ func (s *Server) listCyberspaceSearch(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	s.cyberspace.writeList(w)
+}
+
+func validTaskCyberspaceProviderIDs(ids []string) bool {
+	if len(ids) > len(cyberspaceProviders) {
+		return false
+	}
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if (cyberspaceDomainLookupBase[id] == "" && !cyberspaceSubdomainDiscoverySupported(id)) || seen[id] {
+			return false
+		}
+		seen[id] = true
+	}
+	return true
 }
 
 func (c *cyberspaceSearch) writeList(w http.ResponseWriter) {
@@ -181,6 +209,11 @@ func (s *Server) saveCyberspaceSearch(w http.ResponseWriter, r *http.Request) {
 		if config.Revision != *req.Revision {
 			break
 		}
+		hasAccountUpdate := req.AccountID != "" || (req.Email != nil && *req.Email != "")
+		if !req.Clear && config.Key == "" && req.APIKey == "" && (req.Enabled || hasAccountUpdate) {
+			writeErr(w, http.StatusBadRequest, "请先填写 "+p.credential)
+			return
+		}
 		config, err = c.updatedConfig(p.id, config, req)
 		if err != nil {
 			writeErr(w, http.StatusServiceUnavailable, "加密凭据失败，请检查服务端密钥目录")
@@ -190,7 +223,7 @@ func (s *Server) saveCyberspaceSearch(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, p.dto(config))
 			return
 		}
-		written, err := c.write(p.id, raw, config)
+		written, err := c.saveConfig(p.id, raw, config)
 		if err != nil {
 			writeErr(w, http.StatusServiceUnavailable, "保存搜索引擎配置失败")
 			return
@@ -217,6 +250,9 @@ func (c *cyberspaceSearch) updatedConfig(id string, config cyberspaceConfig, req
 	if req.Clear {
 		config.Key, config.Account = "", ""
 	}
+	if req.Clear || req.APIKey != "" {
+		config.ZoomEyeRegion = ""
+	}
 	account := req.AccountID
 	if req.Email != nil {
 		account = *req.Email
@@ -236,10 +272,28 @@ func (c *cyberspaceSearch) updatedConfig(id string, config cyberspaceConfig, req
 			config.Account = sealCyberspaceValue(aead, id+"/account", account)
 		}
 	}
-	config.Enabled = req.Enabled
+	config.Enabled = req.Enabled && config.Key != ""
 	config.Revision++
 	config.Test = nil
 	return config, nil
+}
+
+func (c *cyberspaceSearch) saveConfig(id, previous string, config cyberspaceConfig) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	written, err := c.write(id, previous, config)
+	if written && !config.Enabled {
+		if cancel := c.activeProbes[id]; cancel != nil {
+			cancel()
+		}
+		if cancel := c.activeAssetLookups[id]; cancel != nil {
+			cancel()
+		}
+		for _, cancel := range c.activeDiscoveries[id] {
+			cancel()
+		}
+	}
+	return written, err
 }
 
 func (s *Server) testCyberspaceSearch(w http.ResponseWriter, r *http.Request) {
@@ -306,19 +360,41 @@ func (s *Server) runCyberspaceTests(c *cyberspaceSearch) (failed bool) {
 }
 
 func (s *Server) testAndRecordCyberspaceProvider(c *cyberspaceSearch, p cyberspaceProvider) error {
+	// A disable must either prevent registration or cancel the registered request.
+	c.mu.Lock()
 	config, raw, err := c.read(p.id)
-	if err != nil || !config.Enabled || config.Key == "" {
+	if err != nil || !config.Enabled {
+		c.mu.Unlock()
 		return err
 	}
+	ctx, cancel := context.WithCancel(s.ctx)
+	c.activeProbes[p.id] = cancel
+	c.mu.Unlock()
+	defer func() {
+		cancel()
+		c.mu.Lock()
+		delete(c.activeProbes, p.id)
+		c.mu.Unlock()
+	}()
 	at := time.Now().UTC()
 	status, reason := "unverified", "probe_unavailable"
 	if p.endpoint != "" {
+		if p.id == "zoomeye" && config.ZoomEyeRegion == zoomEyeCN {
+			p.endpoint = cyberspaceZoomEyeCN
+		}
 		key, account, err := c.openCredentials(p.id, config)
 		if err != nil {
 			status, reason = "failed", "credential_storage_error"
-		} else {
-			status, reason = probeCyberspaceProvider(s.ctx, c.client, p, key, account)
+		} else if ctx.Err() == nil {
+			var verifiedRegion cyberspaceZoomEyeRegion
+			status, reason, verifiedRegion = probeCyberspaceProvider(ctx, c.client, p, key, account)
+			if verifiedRegion != "" {
+				config.ZoomEyeRegion = verifiedRegion
+			}
 		}
+	}
+	if ctx.Err() != nil {
+		return nil
 	}
 	config.Test = &cyberspaceTest{Status: status, Reason: reason, TestedAt: at}
 	written, err := c.write(p.id, raw, config)

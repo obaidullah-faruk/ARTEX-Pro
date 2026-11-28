@@ -379,8 +379,10 @@ var builtinSkillVisibility = map[string][]string{
 	"authorized-pentest-router":                    defaultSkillAgentKeys,
 	"conducting-internal-network-penetration-test": defaultSkillAgentKeys,
 	"find-security-vulnerabilities-in-code":        defaultSkillAgentKeys,
+	"interpret-cyberspace-observations":            {"auto"},
 	"owasp-top-10-testing":                         defaultSkillAgentKeys,
 	"playwright-cli":                               defaultSkillAgentKeys,
+	"redteam-cyberspace-attack-surface":            {"worker"},
 	"scopesentry":                                  defaultSkillAgentKeys,
 	"web-app-penetration-testing":                  defaultSkillAgentKeys,
 }

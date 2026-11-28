@@ -1,6 +1,7 @@
 package db
 
 import (
+	"database/sql"
 	"fmt"
 	"strings"
 )
@@ -81,8 +82,17 @@ func (s *AssetStore) RegisterDiscoveredTaskDomains(taskID int64, boundary string
 	if !taskExists {
 		return nil, ErrTaskAssetTaskNotFound
 	}
+	// 防止审核后新增或修改拦截规则与资产提升并发，导致候选绕过最新规则。
+	if _, err := tx.Exec(`LOCK TABLE asset_intercept_rules, task_intercept_rules IN SHARE MODE`); err != nil {
+		return nil, fmt.Errorf("lock asset interception rules: %w", err)
+	}
+	globalBlock, taskBlock, taskAllow, err := discoveredDomainGateRules(tx, taskID)
+	if err != nil {
+		return nil, err
+	}
 
 	scoped := &AssetStore{db: s.db, company: s.company, tx: tx}
+	blockRules := append(append([]AssetInterceptRule(nil), globalBlock...), taskBlock...)
 	seen := make(map[string]struct{}, len(candidates))
 	registered := make([]RegisteredTaskDomain, 0, len(candidates))
 	for _, candidate := range candidates {
@@ -105,6 +115,9 @@ func (s *AssetStore) RegisterDiscoveredTaskDomains(taskID int64, boundary string
 			continue
 		}
 		seen[domain] = struct{}{}
+		if decision := EvaluateAssetGate(blockRules, taskAllow, []string{domain}, nil, nil); !decision.Allowed {
+			return nil, fmt.Errorf("discovered domain %q rejected by asset gate: %s", domain, decision.Reason)
+		}
 
 		var assetID int64
 		assetType := "subdomain"
@@ -168,6 +181,49 @@ SET task_ids = ARRAY(SELECT DISTINCT unnest(task_ids || ARRAY[$2::bigint]))
 		return nil, err
 	}
 	return registered, nil
+}
+
+func discoveredDomainGateRules(tx *sql.Tx, taskID int64) (globalBlock, taskBlock, taskAllow []AssetInterceptRule, err error) {
+	rows, err := tx.Query(`SELECT ` + assetInterceptRuleCols + ` FROM asset_intercept_rules ORDER BY builtin DESC, id DESC`)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("load global asset interception rules: %w", err)
+	}
+	for rows.Next() {
+		rule, scanErr := scanAssetInterceptRule(rows)
+		if scanErr != nil {
+			rows.Close()
+			return nil, nil, nil, scanErr
+		}
+		globalBlock = append(globalBlock, rule)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, nil, nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, nil, nil, err
+	}
+
+	rows, err = tx.Query(`SELECT `+taskInterceptRuleCols+` FROM task_intercept_rules WHERE task_id=$1 ORDER BY action, id`, taskID)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("load task asset interception rules: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		rule, scanErr := scanTaskInterceptRule(rows)
+		if scanErr != nil {
+			return nil, nil, nil, scanErr
+		}
+		if rule.Action == "allow" {
+			taskAllow = append(taskAllow, rule)
+		} else {
+			taskBlock = append(taskBlock, rule)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, nil, err
+	}
+	return globalBlock, taskBlock, taskAllow, nil
 }
 
 func containsDiscoveryEvidence(evidence []string, want string) bool {

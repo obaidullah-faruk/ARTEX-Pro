@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	TaskArchiveFormatVersion       = 3
+	TaskArchiveFormatVersion       = 4
 	TaskArchiveLegacyFormatVersion = 1
 	TaskArchiveLLMRecordsPath      = "database/llm_records.ndjson"
 )
@@ -585,6 +585,7 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 		{"task_relations", `SELECT * FROM task_relations WHERE task_id=$1 ORDER BY created_at,source_task_id`, []any{taskID}},
 		{"task_asset_links", `SELECT * FROM task_asset_links WHERE task_id=$1 ORDER BY asset_id`, []any{taskID}},
 		{"task_cyberspace_evidence", `SELECT * FROM task_cyberspace_evidence WHERE task_id=$1 ORDER BY saved_at,id`, []any{taskID}},
+		{"task_cyberspace_candidates", `SELECT * FROM task_cyberspace_candidates WHERE task_id=$1 ORDER BY created_at,id`, []any{taskID}},
 		{"task_cyberspace_reviews", `SELECT * FROM task_cyberspace_reviews WHERE task_id=$1 ORDER BY created_at,id`, []any{taskID}},
 		{"task_llm_profiles", `SELECT * FROM task_llm_profiles WHERE task_id=$1 ORDER BY position`, []any{taskID}},
 		{"task_scope", `SELECT * FROM task_scope WHERE task_id=$1 ORDER BY id`, []any{taskID}},

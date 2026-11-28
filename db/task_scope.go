@@ -12,7 +12,8 @@ import (
 // per-task authorization edge. Rows come from insertAssets (source='auto',
 // conservative, one per explicitly-inserted asset), the add_task_scope tool
 // (source='agent'), manual task registration (source='manual'), or filtered
-// passive subdomain discovery (source='cyberspace').
+// reviewed cyberspace candidates promoted after the backend rechecks ownership and
+// authorization rules (source='cyberspace').
 type TaskScope struct {
 	ID        int64  `json:"id"`
 	TaskID    int64  `json:"task_id"`

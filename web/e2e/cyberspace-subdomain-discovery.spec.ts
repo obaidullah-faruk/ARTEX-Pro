@@ -44,7 +44,7 @@ test("new task requires red-team opt-in before selecting cyberspace providers", 
               configured: true,
               asset_lookup_supported: false,
               subdomain_discovery_supported: true,
-              discovery_capabilities: ["子域名", "ICP备案主体", "证书持有者组织"],
+              discovery_capabilities: ["子域名", "ICP备案主体", "证书持有者组织", "被动服务标题/协议/端口/服务端"],
             },
             {
               id: "hunter_how",
@@ -85,17 +85,15 @@ test("new task requires red-team opt-in before selecting cyberspace providers", 
   await page.getByRole("button", { name: "新建任务" }).click();
 
   const dialog = page.getByRole("dialog");
-  await expect(dialog.getByText("网络空间搜索引擎（实验功能）", { exact: true })).toBeVisible();
+  await expect(dialog.getByText("网络空间搜索引擎（红队专项）", { exact: true })).toBeVisible();
   await expect(
     dialog.getByText(
-      "勾选搜索引擎后，artex-pro可能根据搜索引擎返回目标拓展更多攻击面，请先评估授权测试范围，按需勾选。",
-      {
-        exact: true,
-      },
+      "勾选后会按所选来源进行被动发现，可能消耗供应商查询额度与 LLM Token。结果先进入候选清单，由 Work Skill 评估；仅明确选择且通过归属及拦截规则复核的候选会进入测试。",
+      { exact: true },
     ),
   ).toBeVisible();
-  await expect(dialog.getByText(/FOFA 支持 ICP 与证书持有者组织关系扩展/)).toBeVisible();
-  await expect(dialog.getByText(/自动发现：子域名 \/ ICP备案主体 \/ 证书持有者组织/)).toBeVisible();
+  await expect(dialog.getByText(/FOFA 还提供 ICP、\s*证书组织及被动服务信息/)).toBeVisible();
+  await expect(dialog.getByText(/自动发现：子域名 \/ ICP备案主体 \/ 证书持有者组织 \/ 被动服务标题/)).toBeVisible();
 
   const fofa = dialog.getByRole("checkbox", { name: /FOFA/ });
   const hunterHow = dialog.getByRole("checkbox", { name: /hunter\.how/ });

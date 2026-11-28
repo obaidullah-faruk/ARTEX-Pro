@@ -691,6 +691,28 @@ CREATE TABLE IF NOT EXISTS task_cyberspace_evidence (
 );
 CREATE INDEX IF NOT EXISTS idx_task_cyberspace_evidence_asset ON task_cyberspace_evidence(task_id, asset_id);
 
+CREATE TABLE IF NOT EXISTS task_cyberspace_candidates (
+    id                 UUID NOT NULL,
+    task_id            BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    domain             TEXT NOT NULL,
+    icp                TEXT NOT NULL DEFAULT '',
+    sources            TEXT[] NOT NULL DEFAULT '{}',
+    relation           TEXT NOT NULL DEFAULT '',
+    ownership_evidence TEXT[] NOT NULL DEFAULT '{}',
+    service_hints      JSONB NOT NULL DEFAULT '[]'::jsonb,
+    priority           TEXT NOT NULL DEFAULT '' CHECK (priority IN ('', 'high', 'medium', 'low')),
+    assessment         TEXT NOT NULL DEFAULT '',
+    scheduled_at       TIMESTAMPTZ,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY(task_id, id),
+    UNIQUE(task_id, domain),
+    CHECK (jsonb_typeof(service_hints)='array')
+);
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS service_hints JSONB NOT NULL DEFAULT '[]'::jsonb;
+CREATE INDEX IF NOT EXISTS idx_task_cyberspace_candidates_pending
+    ON task_cyberspace_candidates(task_id, scheduled_at, domain);
+
 CREATE TABLE IF NOT EXISTS task_cyberspace_reviews (
     task_id BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
     id UUID NOT NULL,
@@ -774,7 +796,7 @@ WHERE t.active_llm_profile_id IS NULL
 --     （root_domain→root_domain，subdomain/service/endpoint→subdomain(host)，ip→ip）；
 --     side-effect 派生的资产不入范围（钩子在 handler 顶层，派生在 db 层内部）。
 --   agent 填(source='agent')：add_task_scope 加 company/root_domain/subdomain/ip。
---   cyberspace 填(source='cyberspace')：任务启动时通过授权闸门的被动子域发现结果。
+--   cyberspace 填(source='cyberspace')：红队专项 Skill 评估后，由后端复核并明确选中的搜索候选。
 -- 覆盖度 = 匹配 active 行的 assets（分母）中，被 fact 节点锚定过的占比（分子）。
 CREATE TABLE IF NOT EXISTS task_scope (
     id          BIGSERIAL PRIMARY KEY,

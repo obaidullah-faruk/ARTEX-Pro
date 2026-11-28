@@ -3394,9 +3394,10 @@ function CreateTaskSheet({
             </Field>
 
             <FieldSet className="gap-3">
-              <FieldLegend variant="label">网络空间搜索引擎（实验功能）</FieldLegend>
+              <FieldLegend variant="label">网络空间搜索引擎（红队专项）</FieldLegend>
               <FieldDescription className="text-destructive">
-                勾选搜索引擎后，artex-pro可能根据搜索引擎返回目标拓展更多攻击面，请先评估授权测试范围，按需勾选。
+                勾选后会按所选来源进行被动发现，可能消耗供应商查询额度与 LLM Token。结果先进入候选清单，由 Work Skill
+                评估；仅明确选择且通过归属及拦截规则复核的候选会进入测试。
               </FieldDescription>
               <label htmlFor="task-redteam-special" className="flex items-center gap-2 text-sm">
                 <Checkbox
@@ -3412,8 +3413,8 @@ function CreateTaskSheet({
                 红队专项
               </label>
               <FieldDescription>
-                每次搜索最多返回 100 条（VirusTotal 子域查询最多 40 条），本任务最多登记 500 个唯一域名。当前 FOFA 支持
-                ICP 与证书持有者组织关系扩展；其他来源按其已实现能力执行。
+                每个来源每次最多发现 100 条（VirusTotal 最多 40 条），本任务最多保存 500 个候选。FOFA 还提供 ICP、
+                证书组织及被动服务信息；每次最多安排 20 个高/中优先级候选测试。
               </FieldDescription>
               {cyberspaceProviders === null && (
                 <FieldDescription>

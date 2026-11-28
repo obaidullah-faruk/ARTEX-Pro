@@ -20,6 +20,7 @@ import (
 	"time"
 
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/google/uuid"
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
 )
@@ -49,10 +50,15 @@ var cyberspaceRelativeSubdomainProviders = map[string]bool{
 
 type cyberspaceDiscoveryProviderResult struct {
 	providerID    string
-	domains       []string
+	observations  []cyberspaceDomainObservation
 	owned         []cyberspaceOwnedDomain
 	reason        string
 	ownershipNote string
+}
+
+type cyberspaceDomainObservation struct {
+	domain       string
+	serviceHints []db.TaskCyberspaceServiceHint
 }
 
 type cyberspaceOwnedDomain struct {
@@ -63,17 +69,18 @@ type cyberspaceOwnedDomain struct {
 }
 
 type cyberspaceDiscoveryCandidate struct {
-	sources   map[string]struct{}
-	relations map[string]struct{}
-	evidence  map[string]struct{}
-	icp       string
+	sources      map[string]struct{}
+	relations    map[string]struct{}
+	evidence     map[string]struct{}
+	serviceHints map[string]db.TaskCyberspaceServiceHint
+	icp          string
 }
 
 type cyberspaceDiscoverySummary struct {
 	TargetDomain      string   `json:"target_domain,omitempty"`
 	Providers         []string `json:"providers"`
-	RegisteredDomains int      `json:"registered_domains"`
-	CreatedIntents    int      `json:"created_test_intents"`
+	CandidatesSaved   int      `json:"candidates_saved"`
+	PendingCandidates int      `json:"pending_candidates"`
 	Truncated         bool     `json:"truncated"`
 	Warnings          []string `json:"warnings,omitempty"`
 }
@@ -88,7 +95,7 @@ func cyberspaceDiscoveryCapabilities(providerID string) []string {
 		capabilities = append(capabilities, "子域名")
 	}
 	if providerID == "fofa" {
-		capabilities = append(capabilities, "ICP备案主体", "证书持有者组织")
+		capabilities = append(capabilities, "ICP备案主体", "证书持有者组织", "被动服务标题/协议/端口/服务端")
 	}
 	return capabilities
 }
@@ -183,8 +190,8 @@ FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL`, taskID).
 				return
 			}
 			defer func() { <-semaphore }()
-			domains, reason := c.fetchTaskSubdomains(ctx, t.ID, providerID, boundary)
-			result := cyberspaceDiscoveryProviderResult{providerID: providerID, domains: domains, reason: reason}
+			observations, reason := c.fetchTaskSubdomains(ctx, t.ID, providerID, boundary)
+			result := cyberspaceDiscoveryProviderResult{providerID: providerID, observations: observations, reason: reason}
 			if providerID == "fofa" {
 				result.owned, result.ownershipNote = c.fetchFOFAOrganizationDomains(ctx, taskID, boundary)
 			}
@@ -207,8 +214,8 @@ FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL`, taskID).
 		if result.ownershipNote != "" {
 			summary.Warnings = append(summary.Warnings, result.providerID+" 组织归属查询: "+result.ownershipNote)
 		}
-		for _, raw := range result.domains {
-			domain := normalizeCyberspaceDiscoveryDomain(raw, boundary, cyberspaceRelativeSubdomainProviders[result.providerID])
+		for _, observation := range result.observations {
+			domain := normalizeCyberspaceDiscoveryDomain(observation.domain, boundary, cyberspaceRelativeSubdomainProviders[result.providerID])
 			if domain == "" {
 				continue
 			}
@@ -216,6 +223,13 @@ FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL`, taskID).
 			candidate.sources[result.providerID] = struct{}{}
 			candidate.relations["subdomain"] = struct{}{}
 			candidate.evidence["same_root_domain"] = struct{}{}
+			for _, hint := range observation.serviceHints {
+				hint.Source = result.providerID
+				key := strings.Join([]string{hint.Protocol, hint.Port, hint.Title, hint.Server}, "|")
+				if len(candidate.serviceHints) < 5 || candidate.serviceHints[key].Source != "" {
+					candidate.serviceHints[key] = hint
+				}
+			}
 		}
 		for _, owned := range result.owned {
 			domain := db.DomainKey(owned.domain)
@@ -248,7 +262,7 @@ FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL`, taskID).
 		domains = append(domains, domain)
 	}
 	sort.Strings(domains)
-	accepted := make([]db.DiscoveredTaskDomain, 0, min(len(domains), db.MaxDiscoveredTaskDomains))
+	accepted := make([]db.TaskCyberspaceCandidate, 0, min(len(domains), db.MaxDiscoveredTaskDomains))
 	truncated := false
 	for _, domain := range domains {
 		if len(accepted) == db.MaxDiscoveredTaskDomains {
@@ -269,59 +283,26 @@ FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL`, taskID).
 		sort.Strings(sources)
 		relations := sortedEvidence(candidate.relations)
 		evidence := sortedEvidence(candidate.evidence)
-		accepted = append(accepted, db.DiscoveredTaskDomain{Domain: domain, ICP: candidate.icp, Sources: sources, Relation: strings.Join(relations, ","), OwnershipEvidence: evidence})
+		accepted = append(accepted, db.TaskCyberspaceCandidate{
+			ID: uuid.NewString(), Domain: domain, ICP: candidate.icp, Sources: sources,
+			Relation: strings.Join(relations, ","), OwnershipEvidence: evidence,
+			ServiceHints: sortedServiceHints(candidate.serviceHints),
+		})
 	}
 	if len(accepted) == 0 || ctx.Err() != nil {
 		return summary
 	}
-	registered, err := assets.RegisterDiscoveredTaskDomains(taskID, boundary, accepted)
-	if err != nil {
-		log.Printf("[cyberspace-discovery] task %s: 域名登记失败: %v", t.ID, err)
+	if err := c.db.SaveTaskCyberspaceCandidates(ctx, taskID, accepted); err != nil {
+		log.Printf("[cyberspace-discovery] task %s: 保存候选失败: %v", t.ID, err)
 		return summary
 	}
-	summary.RegisteredDomains = len(registered)
-
-	var originID int64
-	if originID, _ = t.Store.OriginFactID(); originID <= 0 {
-		originID = 0
+	summary.CandidatesSaved = len(accepted)
+	_, summary.PendingCandidates, err = c.db.ListTaskCyberspaceCandidates(ctx, taskID, 1, 0)
+	if err != nil {
+		log.Printf("[cyberspace-discovery] task %s: 统计候选失败: %v", t.ID, err)
 	}
-	createdIntents := 0
-	for _, subdomain := range registered {
-		if ctx.Err() != nil {
-			break
-		}
-		var intentExists bool
-		if err := c.db.QueryRowContext(ctx, `SELECT EXISTS(
-SELECT 1 FROM exploration_nodes node
-JOIN exploration_anchors anchor ON anchor.node_id=node.id
-WHERE node.exploration_id=$1 AND node.kind='intent'
-  AND node.payload->>'source'='cyberspace_search' AND anchor.asset_id=$2)`, t.Store.ID(), subdomain.AssetID).Scan(&intentExists); err != nil {
-			log.Printf("[cyberspace-discovery] task %s: 检查域名测试意图失败: %v", t.ID, err)
-			continue
-		}
-		if intentExists {
-			continue
-		}
-		summary := fmt.Sprintf("对通过归属证据校验的被动发现域名 %s 执行安全测试", subdomain.Domain)
-		intentID, err := t.Store.AddIntent(map[string]any{
-			"summary":   summary,
-			"asset_ids": []int64{subdomain.AssetID},
-			"source":    "cyberspace_search",
-		}, 8, []int64{subdomain.AssetID}, "cyberspace")
-		if err != nil {
-			log.Printf("[cyberspace-discovery] task %s: 创建域名测试意图失败", t.ID)
-			continue
-		}
-		createdIntents++
-		if originID > 0 {
-			if err := t.Store.Link(originID, db.RelDerivedFrom, intentID); err != nil {
-				log.Printf("[cyberspace-discovery] task %s: 域名意图血缘登记失败", t.ID)
-			}
-		}
-	}
-	summary.CreatedIntents = createdIntents
 	summary.Truncated = truncated
-	log.Printf("[cyberspace-discovery] task %s: 登记归属域名 %d 个，创建测试意图 %d 个，达到数量上限=%t", t.ID, len(registered), createdIntents, truncated)
+	log.Printf("[cyberspace-discovery] task %s: 保存待评估候选 %d 个，达到数量上限=%t", t.ID, len(accepted), truncated)
 	return summary
 }
 
@@ -330,6 +311,7 @@ func ensureCyberspaceDiscoveryCandidate(candidates map[string]*cyberspaceDiscove
 	if candidate == nil {
 		candidate = &cyberspaceDiscoveryCandidate{
 			sources: map[string]struct{}{}, relations: map[string]struct{}{}, evidence: map[string]struct{}{},
+			serviceHints: map[string]db.TaskCyberspaceServiceHint{},
 		}
 		candidates[domain] = candidate
 	}
@@ -342,6 +324,19 @@ func sortedEvidence(values map[string]struct{}) []string {
 		out = append(out, value)
 	}
 	sort.Strings(out)
+	return out
+}
+
+func sortedServiceHints(values map[string]db.TaskCyberspaceServiceHint) []db.TaskCyberspaceServiceHint {
+	out := make([]db.TaskCyberspaceServiceHint, 0, len(values))
+	for _, hint := range values {
+		out = append(out, hint)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		left := strings.Join([]string{out[i].Source, out[i].Protocol, out[i].Port, out[i].Title, out[i].Server}, "|")
+		right := strings.Join([]string{out[j].Source, out[j].Protocol, out[j].Port, out[j].Title, out[j].Server}, "|")
+		return left < right
+	})
 	return out
 }
 
@@ -407,11 +402,11 @@ FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL`, taskID).
 	if err := s.m.PG().QueryRow(`SELECT EXISTS(
 SELECT 1 FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent'
   AND payload->>'source'='cyberspace_search'
-  AND payload->>'summary'=$2)`, t.Store.ID(), "调用 Skill redteam-cyberspace-attack-surface，通过已选网络空间搜索引擎扩展靶标单位自有资产并纳入测试").Scan(&intentExists); err != nil || intentExists {
+  AND payload->>'summary'=$2)`, t.Store.ID(), "调用 Skill redteam-cyberspace-attack-surface，通过已选网络空间搜索引擎发现并评估靶标单位自有资产，按优先级安排后续测试").Scan(&intentExists); err != nil || intentExists {
 		return
 	}
 	intentID, err := t.Store.AddIntent(map[string]any{
-		"summary": "调用 Skill redteam-cyberspace-attack-surface，通过已选网络空间搜索引擎扩展靶标单位自有资产并纳入测试",
+		"summary": "调用 Skill redteam-cyberspace-attack-surface，通过已选网络空间搜索引擎发现并评估靶标单位自有资产，按优先级安排后续测试",
 		"source":  "cyberspace_search",
 	}, 9, nil, "cyberspace_search")
 	if err != nil {
@@ -428,7 +423,7 @@ SELECT 1 FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent'
 func (s *Server) cyberspaceAttackSurfaceTool() actool.CoreTool {
 	return wrTool(
 		"search_cyberspace_attack_surface",
-		"按本任务已选的网络空间搜索引擎，被动发现目标组织的授权资产并创建后续测试意图。必须先加载 Skill redteam-cyberspace-attack-surface；仅能使用本任务原始目标作为发现起点。",
+		"按本任务已选的网络空间搜索引擎，被动发现并保存目标单位的待评估资产候选；本工具不创建资产范围或测试意图。必须先加载 Skill redteam-cyberspace-attack-surface，后续由 Skill 评估候选并使用专用工具安排优先项。仅能使用本任务原始目标作为发现起点。",
 		objSchema(map[string]any{}),
 		func(ctx context.Context, _ json.RawMessage) (actool.Result, error) {
 			run := agent.RunInfoFrom(ctx)
@@ -459,7 +454,7 @@ func normalizeCyberspaceDiscoveryDomain(raw, boundary string, relative bool) str
 	return domain
 }
 
-func (c *cyberspaceSearch) fetchTaskSubdomains(parent context.Context, taskID, providerID, domain string) ([]string, string) {
+func (c *cyberspaceSearch) fetchTaskSubdomains(parent context.Context, taskID, providerID, domain string) ([]cyberspaceDomainObservation, string) {
 	provider, ok := cyberspaceProviderByID(providerID)
 	if !ok || !cyberspaceSubdomainDiscoverySupported(providerID) {
 		return nil, "unsupported_provider"
@@ -524,11 +519,11 @@ func (c *cyberspaceSearch) fetchTaskSubdomains(parent context.Context, taskID, p
 	if len(body) > cyberspaceProbeLimit {
 		return nil, "response_too_large"
 	}
-	domains, err := parseCyberspaceSubdomainResponse(providerID, body)
+	observations, err := parseCyberspaceSubdomainObservations(providerID, body)
 	if err != nil {
 		return nil, "invalid_response"
 	}
-	return domains, ""
+	return observations, ""
 }
 
 const maxFOFAIdentitySearches = 6
@@ -807,7 +802,7 @@ func newCyberspaceSubdomainDiscoveryRequest(ctx context.Context, provider cybers
 		endpoint = cyberspaceDomainLookupBase[provider.id]
 		query.Set("qbase64", base64.StdEncoding.EncodeToString([]byte(`domain="`+domain+`"`)))
 		query.Set("size", strconv.Itoa(cyberspaceDiscoveryPageSize))
-		query.Set("fields", "domain")
+		query.Set("fields", "domain,title,port,protocol,server")
 		query.Set("key", key)
 		if account != "" {
 			query.Set("email", account)
@@ -1019,6 +1014,64 @@ func parseCyberspaceSubdomainResponse(providerID string, body []byte) ([]string,
 	default:
 		return nil, errors.New("unsupported subdomain discovery provider")
 	}
+}
+
+func parseCyberspaceSubdomainObservations(providerID string, body []byte) ([]cyberspaceDomainObservation, error) {
+	if providerID != "fofa" {
+		domains, err := parseCyberspaceSubdomainResponse(providerID, body)
+		if err != nil {
+			return nil, err
+		}
+		observations := make([]cyberspaceDomainObservation, 0, len(domains))
+		for _, domain := range domains {
+			observations = append(observations, cyberspaceDomainObservation{domain: domain})
+		}
+		return observations, nil
+	}
+	var data struct {
+		Error   *bool      `json:"error"`
+		Results [][]string `json:"results"`
+	}
+	if err := json.Unmarshal(body, &data); err != nil || data.Error == nil || *data.Error {
+		return nil, errors.New("invalid FOFA response")
+	}
+	observations := make([]cyberspaceDomainObservation, 0, min(len(data.Results), cyberspaceDiscoveryPageSize))
+	for _, row := range data.Results {
+		if len(row) == 0 || strings.TrimSpace(row[0]) == "" {
+			continue
+		}
+		observation := cyberspaceDomainObservation{domain: row[0]}
+		hint := db.TaskCyberspaceServiceHint{}
+		if len(row) > 1 {
+			hint.Title = cyberspaceServiceField(row[1])
+		}
+		if len(row) > 2 {
+			hint.Port = cyberspaceServiceField(row[2])
+		}
+		if len(row) > 3 {
+			hint.Protocol = cyberspaceServiceField(row[3])
+		}
+		if len(row) > 4 {
+			hint.Server = cyberspaceServiceField(row[4])
+		}
+		if hint.Title != "" || hint.Port != "" || hint.Protocol != "" || hint.Server != "" {
+			observation.serviceHints = []db.TaskCyberspaceServiceHint{hint}
+		}
+		observations = append(observations, observation)
+		if len(observations) == cyberspaceDiscoveryPageSize {
+			break
+		}
+	}
+	return observations, nil
+}
+
+func cyberspaceServiceField(value string) string {
+	value = strings.TrimSpace(value)
+	runes := []rune(value)
+	if len(runes) > 160 {
+		value = string(runes[:160])
+	}
+	return value
 }
 
 func limitCyberspaceSubdomains(domains []string) []string {

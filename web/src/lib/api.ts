@@ -30,8 +30,10 @@ import type {
   CoverageGraphData,
   CyberspaceAssetObservation,
   CyberspaceAssetPreview,
+  CyberspaceProductFingerprintMode,
   CyberspaceSearchConfig,
   CyberspaceSearchProvider,
+  CyberspaceTaskCandidatePage,
   CyberspaceTaskEvidence,
   CyberspaceTaskReview,
   DailyTokenBucket,
@@ -573,15 +575,20 @@ export const api = {
   detachTaskAsset: (taskId: string, assetId: number) => del<{ detached: number }>(`/tasks/${taskId}/assets/${assetId}`),
   taskCyberspacePreview: (taskId: string, assetId: number) =>
     get<CyberspaceAssetPreview>(`/tasks/${encodeURIComponent(taskId)}/assets/${assetId}/cyberspace-preview`),
-  observeTaskAsset: (taskId: string, assetId: number, providerId: string, certificateSHA1?: string) =>
+  observeTaskAsset: (taskId: string, assetId: number, providerId: string, certificateSHA1?: string, productMode?: CyberspaceProductFingerprintMode) =>
     post<CyberspaceAssetObservation>(`/tasks/${encodeURIComponent(taskId)}/assets/${assetId}/cyberspace-observation`, {
       provider_id: providerId,
       certificate_sha1: certificateSHA1,
+      product_fingerprint_mode: productMode,
       include_evidence_receipt: true,
     }),
   taskCyberspaceEvidence: (taskId: string) =>
     get<{ evidence: CyberspaceTaskEvidence[]; reviews: CyberspaceTaskReview[] }>(
       `/tasks/${encodeURIComponent(taskId)}/cyberspace-evidence`,
+    ),
+  taskCyberspaceCandidates: (taskId: string, offset: number) =>
+    get<CyberspaceTaskCandidatePage>(
+      `/tasks/${encodeURIComponent(taskId)}/cyberspace-candidates?offset=${offset}`,
     ),
   saveTaskCyberspaceEvidence: (taskId: string, receipt: string) =>
     post<CyberspaceTaskEvidence>(`/tasks/${encodeURIComponent(taskId)}/cyberspace-evidence`, { receipt }),

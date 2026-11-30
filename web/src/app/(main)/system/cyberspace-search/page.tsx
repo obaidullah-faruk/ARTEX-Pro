@@ -149,6 +149,8 @@ function ProviderCard({
                     provider.discovery_capabilities.length > 0 &&
                       `自动发现：${provider.discovery_capabilities.join("、")}`,
                     provider.asset_lookup_supported && "任务资产核验",
+                    provider.manual_fingerprint_capabilities?.length &&
+                      `人工核验：${provider.manual_fingerprint_capabilities.join("、")}`,
                   ]
                     .filter(Boolean)
                     .join(" · ") || "仅连接测试"}

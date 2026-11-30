@@ -930,7 +930,14 @@ export interface TrafficHost {
 }
 
 // ---- App settings (runtime toggles) ----
-type CyberspacePreviewProvider = { id: string; name: string; lookup_ready: boolean };
+export type CyberspaceProductFingerprintMode = "basic" | "with_icon";
+
+type CyberspacePreviewProvider = {
+  id: string;
+  name: string;
+  lookup_ready: boolean;
+  product_fingerprint_modes?: CyberspaceProductFingerprintMode[];
+};
 
 export type CyberspaceAssetPreview = (
   | { domain: string; ip?: never; certificate_provider?: never }
@@ -947,14 +954,52 @@ export interface CyberspaceAssetObservation {
   observed_at?: string;
   queried_at: string;
   evidence_receipt?: string;
+  product_fingerprints?: {
+    title?: string;
+    protocol?: string;
+    port?: number;
+    server?: string;
+    icon_hash?: string;
+    hash_kind?: string;
+  }[];
+  product_fingerprints_truncated?: boolean;
 }
 
-export interface CyberspaceTaskEvidence extends Omit<CyberspaceAssetObservation, "evidence_receipt"> {
+export interface CyberspaceTaskEvidence
+  extends Omit<CyberspaceAssetObservation, "evidence_receipt" | "product_fingerprints" | "product_fingerprints_truncated"> {
   id: string;
   asset_id: number;
   asset: string;
   kind: "domain" | "ip" | "certificate";
   provider_id: string;
+}
+
+export interface CyberspaceCandidateEvidence {
+  icp?: string;
+  sources: string[];
+  relation?: string;
+  ownership_evidence: string[];
+  service_hints?: { source: string; title?: string; server?: string; protocol?: string; port?: string }[];
+}
+
+export interface CyberspaceTaskCandidate {
+  candidate_id: string;
+  domain: string;
+  collected_at?: string;
+  evidence: CyberspaceCandidateEvidence;
+  last_review?: {
+    priority: string;
+    assessment: string;
+    recorded_at?: string;
+    evidence: CyberspaceCandidateEvidence;
+  };
+  changed_fields?: ("sources" | "ownership" | "service_hints")[];
+}
+
+export interface CyberspaceTaskCandidatePage {
+  items: CyberspaceTaskCandidate[];
+  has_more: boolean;
+  limit: number;
 }
 
 export interface CyberspaceCitedText {
@@ -994,6 +1039,7 @@ export interface CyberspaceSearchProvider {
   asset_lookup_supported: boolean;
   subdomain_discovery_supported: boolean;
   discovery_capabilities: string[];
+  manual_fingerprint_capabilities?: string[];
   revision: number;
   test?: {
     status: "passed" | "failed" | "unverified";

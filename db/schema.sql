@@ -710,6 +710,8 @@ CREATE TABLE IF NOT EXISTS task_cyberspace_candidates (
     CHECK (jsonb_typeof(service_hints)='array')
 );
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS service_hints JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS collected_at TIMESTAMPTZ;
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS last_review JSONB;
 CREATE INDEX IF NOT EXISTS idx_task_cyberspace_candidates_pending
     ON task_cyberspace_candidates(task_id, scheduled_at, domain);
 

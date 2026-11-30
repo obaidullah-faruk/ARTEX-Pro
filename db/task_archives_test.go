@@ -341,6 +341,12 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 		len(candidates[0].ServiceHints) != 1 || candidates[0].ServiceHints[0].Port != "8443" {
 		t.Fatalf("candidate did not survive archive restore: rows=%+v total=%d err=%v", candidates, candidateCount, err)
 	}
+	views, more, err := d.TaskCyberspaceCandidateViews(t.Context(), task.ID, 0)
+	if err != nil || more || len(views) != 1 || views[0].CollectedAt == nil || views[0].LastReview == nil ||
+		views[0].LastReview.RecordedAt == nil || len(views[0].ChangedFields) != 0 ||
+		views[0].LastReview.Assessment != "合成归档测试候选。" {
+		t.Fatalf("candidate view did not retain review snapshot: rows=%+v more=%t err=%v", views, more, err)
+	}
 	var reviewInput struct {
 		EvidenceIDs []string `json:"evidence_ids"`
 	}

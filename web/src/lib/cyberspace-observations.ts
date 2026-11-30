@@ -6,5 +6,6 @@ export const observationReasons: Record<string, string> = {
   invalid_response: "供应商回包格式异常",
   partial_result: "当前返回页中无所查域名记录",
   rate_limited: "请求频率或套餐额度受限",
+  response_too_large: "供应商回包超过大小上限，无法核验",
   timeout: "等待供应商响应超时",
 };

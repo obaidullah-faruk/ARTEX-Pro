@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -40,12 +41,14 @@ func cyberspaceDomainLookupReady(id, domain string) bool {
 }
 
 type cyberspaceAssetObservation struct {
-	Provider   string     `json:"provider"`
-	Status     string     `json:"status"`
-	Reason     string     `json:"reason,omitempty"`
-	Count      *uint64    `json:"count,omitempty"`
-	ObservedAt *time.Time `json:"observed_at,omitempty"`
-	QueriedAt  time.Time  `json:"queried_at"`
+	Provider                     string     `json:"provider"`
+	Status                       string     `json:"status"`
+	Reason                       string     `json:"reason,omitempty"`
+	Count                        *uint64    `json:"count,omitempty"`
+	ObservedAt                   *time.Time `json:"observed_at,omitempty"`
+	QueriedAt                    time.Time  `json:"queried_at"`
+	productFingerprints          []cyberspaceProductFingerprint
+	productFingerprintsTruncated bool
 }
 
 func (s *Server) lookupCyberspaceAsset(w http.ResponseWriter, r *http.Request) {
@@ -58,6 +61,7 @@ func (s *Server) lookupCyberspaceAsset(w http.ResponseWriter, r *http.Request) {
 		ProviderID      string  `json:"provider_id"`
 		CertificateSHA1 *string `json:"certificate_sha1"`
 		EvidenceReceipt bool    `json:"include_evidence_receipt"`
+		ProductMode     string  `json:"product_fingerprint_mode"`
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 512))
 	decoder.DisallowUnknownFields()
@@ -76,6 +80,10 @@ func (s *Server) lookupCyberspaceAsset(w http.ResponseWriter, r *http.Request) {
 	provider, ok := cyberspaceProviderByID(input.ProviderID)
 	if !ok || !asset.lookupReady(provider.id, certificate != "") {
 		writeErr(w, http.StatusBadRequest, "该供应商暂不支持核验此资产")
+		return
+	}
+	if input.ProductMode != "" && (certificate != "" || !slices.Contains(asset.productFingerprintModes(provider.id), input.ProductMode)) {
+		writeErr(w, http.StatusBadRequest, "当前资产或供应商不支持所选指纹字段")
 		return
 	}
 	if !asset.providerSelected(provider.id) {
@@ -119,25 +127,31 @@ func (s *Server) lookupCyberspaceAsset(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, "无法读取供应商凭据")
 		return
 	}
-	result := c.readAssetObservation(ctx, provider, asset, certificate, key, account, config.ZoomEyeRegion)
+	result := c.readAssetObservation(ctx, provider, asset, certificate, input.ProductMode, key, account, config.ZoomEyeRegion)
 	if ctx.Err() != nil {
 		writeErr(w, http.StatusConflict, "核验已取消")
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	response := struct {
+		cyberspaceAssetObservation
+		Receipt               string                         `json:"evidence_receipt,omitempty"`
+		Fingerprints          []cyberspaceProductFingerprint `json:"product_fingerprints,omitempty"`
+		FingerprintsTruncated bool                           `json:"product_fingerprints_truncated,omitempty"`
+	}{
+		cyberspaceAssetObservation: result,
+		Fingerprints:               result.productFingerprints,
+		FingerprintsTruncated:      result.productFingerprintsTruncated,
+	}
 	if input.EvidenceReceipt {
 		receipt, err := s.issueCyberspaceEvidenceReceipt(asset, provider.id, certificate != "", result)
 		if err != nil {
 			writeErr(w, http.StatusServiceUnavailable, "无法生成证据凭据")
 			return
 		}
-		writeJSON(w, http.StatusOK, struct {
-			cyberspaceAssetObservation
-			Receipt string `json:"evidence_receipt"`
-		}{result, receipt})
-		return
+		response.Receipt = receipt
 	}
-	writeJSON(w, http.StatusOK, result)
+	writeJSON(w, http.StatusOK, response)
 }
 
 func newCyberspaceDomainRequest(ctx context.Context, provider cyberspaceProvider, domain, key, account string, region cyberspaceZoomEyeRegion) (*http.Request, error) {
@@ -259,7 +273,7 @@ func newCyberspaceIPRequest(ctx context.Context, ip netip.Addr, key string) (*ht
 	return req, nil
 }
 
-func (c *cyberspaceSearch) readAssetObservation(ctx context.Context, provider cyberspaceProvider, asset cyberspaceTaskAsset, certificate, key, account string, region cyberspaceZoomEyeRegion) cyberspaceAssetObservation {
+func (c *cyberspaceSearch) readAssetObservation(ctx context.Context, provider cyberspaceProvider, asset cyberspaceTaskAsset, certificate, productMode, key, account string, region cyberspaceZoomEyeRegion) cyberspaceAssetObservation {
 	result := cyberspaceAssetObservation{Provider: provider.name, Status: "unverified", QueriedAt: time.Now().UTC()}
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
@@ -268,6 +282,8 @@ func (c *cyberspaceSearch) readAssetObservation(ctx context.Context, provider cy
 	switch {
 	case certificate != "":
 		req, err = newCyberspaceCertificateRequest(ctx, asset.ip, certificate, key, region)
+	case productMode != "":
+		req, err = newCyberspaceProductRequest(ctx, provider, asset, productMode, key, account, region)
 	case asset.ip.IsValid():
 		req, err = newCyberspaceIPRequest(ctx, asset.ip, key)
 	default:
@@ -291,21 +307,30 @@ func (c *cyberspaceSearch) readAssetObservation(ctx context.Context, provider cy
 	case http.StatusTooManyRequests:
 		result.Reason = "rate_limited"
 	case http.StatusOK:
-		body, err := io.ReadAll(io.LimitReader(res.Body, cyberspaceProbeLimit+1))
+		limit := int64(cyberspaceProbeLimit)
+		if provider.id == "shodan" && productMode != "" {
+			// The IP detail API includes all indexed service records and their banners.
+			limit = cyberspaceShodanProductResponseLimit
+		}
+		body, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
 		if err != nil {
 			result.Reason = cyberspaceTransportReason(err)
 			return result
 		}
+		if int64(len(body)) > limit {
+			result.Reason = "response_too_large"
+			return result
+		}
 		result.Reason = "invalid_response"
-		if len(body) <= cyberspaceProbeLimit {
-			switch {
-			case certificate != "":
-				result.readZoomEyeObservation(asset.ip.String(), true, body)
-			case asset.ip.IsValid():
-				result.readShodanIPObservation(body)
-			default:
-				result.readBody(provider.id, asset.domain, body)
-			}
+		switch {
+		case certificate != "":
+			result.readZoomEyeObservation(asset.ip.String(), true, body)
+		case productMode != "":
+			result.readProductFingerprints(provider.id, asset, productMode, body)
+		case asset.ip.IsValid():
+			result.readShodanIPObservation(body)
+		default:
+			result.readBody(provider.id, asset.domain, body)
 		}
 	default:
 		result.Reason = "request_rejected"

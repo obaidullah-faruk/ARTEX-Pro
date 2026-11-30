@@ -373,6 +373,7 @@ func TestCyberspaceRoutesRequireAuthentication(t *testing.T) {
 		{"POST", "/api/cyberspace-search/test"},
 		{"GET", "/api/tasks/1/assets/1/cyberspace-preview"},
 		{"POST", "/api/tasks/1/assets/1/cyberspace-observation"},
+		{"GET", "/api/tasks/1/cyberspace-candidates"},
 	} {
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, httptest.NewRequest(route.method, route.path, nil))

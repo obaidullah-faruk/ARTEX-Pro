@@ -49,20 +49,21 @@ type cyberspaceConfig struct {
 }
 
 type cyberspaceProviderDTO struct {
-	ID                          string          `json:"id"`
-	Name                        string          `json:"name"`
-	Credential                  string          `json:"credential"`
-	NeedsAccountID              bool            `json:"needs_account_id"`
-	SupportsEmail               bool            `json:"supports_email"`
-	Configured                  bool            `json:"configured"`
-	AccountIDSet                bool            `json:"account_id_set"`
-	EmailSet                    bool            `json:"email_set"`
-	Enabled                     bool            `json:"enabled"`
-	AssetLookupSupported        bool            `json:"asset_lookup_supported"`
-	SubdomainDiscoverySupported bool            `json:"subdomain_discovery_supported"`
-	DiscoveryCapabilities       []string        `json:"discovery_capabilities"`
-	Revision                    uint64          `json:"revision"`
-	Test                        *cyberspaceTest `json:"test,omitempty"`
+	ID                            string          `json:"id"`
+	Name                          string          `json:"name"`
+	Credential                    string          `json:"credential"`
+	NeedsAccountID                bool            `json:"needs_account_id"`
+	SupportsEmail                 bool            `json:"supports_email"`
+	Configured                    bool            `json:"configured"`
+	AccountIDSet                  bool            `json:"account_id_set"`
+	EmailSet                      bool            `json:"email_set"`
+	Enabled                       bool            `json:"enabled"`
+	AssetLookupSupported          bool            `json:"asset_lookup_supported"`
+	SubdomainDiscoverySupported   bool            `json:"subdomain_discovery_supported"`
+	DiscoveryCapabilities         []string        `json:"discovery_capabilities"`
+	ManualFingerprintCapabilities []string        `json:"manual_fingerprint_capabilities,omitempty"`
+	Revision                      uint64          `json:"revision"`
+	Test                          *cyberspaceTest `json:"test,omitempty"`
 }
 
 type cyberspaceConfigUpdate struct {
@@ -90,10 +91,11 @@ func (p cyberspaceProvider) dto(config cyberspaceConfig) cyberspaceProviderDTO {
 		ID: p.id, Name: p.name, Credential: p.credential, NeedsAccountID: p.accountID, SupportsEmail: p.email,
 		Configured: config.Key != "", AccountIDSet: p.accountID && config.Account != "",
 		EmailSet: p.email && config.Account != "", Enabled: config.Enabled,
-		AssetLookupSupported:        cyberspaceDomainLookupBase[p.id] != "",
-		SubdomainDiscoverySupported: cyberspaceSubdomainDiscoverySupported(p.id),
-		DiscoveryCapabilities:       cyberspaceDiscoveryCapabilities(p.id),
-		Revision:                    config.Revision, Test: config.Test,
+		AssetLookupSupported:          cyberspaceDomainLookupBase[p.id] != "",
+		SubdomainDiscoverySupported:   cyberspaceSubdomainDiscoverySupported(p.id),
+		DiscoveryCapabilities:         cyberspaceDiscoveryCapabilities(p.id),
+		ManualFingerprintCapabilities: cyberspaceManualFingerprintCapabilities(p.id),
+		Revision:                      config.Revision, Test: config.Test,
 	}
 }
 

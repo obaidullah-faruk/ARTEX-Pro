@@ -14,7 +14,17 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { Spinner } from "@/components/ui/spinner";
 import { api } from "@/lib/api";
 import { observationReasons, observationStatus } from "@/lib/cyberspace-observations";
-import type { CyberspaceAssetObservation, CyberspaceAssetPreview, CyberspaceTaskEvidence } from "@/lib/types";
+import type {
+  CyberspaceAssetObservation,
+  CyberspaceAssetPreview,
+  CyberspaceProductFingerprintMode,
+  CyberspaceTaskEvidence,
+} from "@/lib/types";
+
+const productModeLabels = {
+  basic: "产品指纹",
+  with_icon: "产品指纹（含图标哈希）",
+};
 
 export function CyberspaceObservationPreview({
   assetId,
@@ -37,6 +47,7 @@ export function CyberspaceObservationPreview({
   const [error, setError] = useState("");
   const [providerId, setProviderId] = useState("");
   const [certificateMode, setCertificateMode] = useState(initialCertificateMode);
+  const [productMode, setProductMode] = useState<CyberspaceProductFingerprintMode | "presence">("presence");
   const [fingerprint, setFingerprint] = useState("");
   const [running, setRunning] = useState(false);
   const [lookupError, setLookupError] = useState("");
@@ -48,6 +59,8 @@ export function CyberspaceObservationPreview({
   const providers = certificateMode ? certificateProviders : (preview?.providers ?? []);
   const readyProviders = providers.filter((provider) => provider.lookup_ready);
   const selectedProvider = providerId || (readyProviders.length === 1 ? readyProviders[0]?.id : "");
+  const productModes =
+    readyProviders.find((provider) => provider.id === selectedProvider)?.product_fingerprint_modes ?? [];
   const canObserve = Boolean(selectedProvider && (!certificateMode || fingerprint.trim()));
   const busy = running || savingEvidence;
   const evidenceAdded = Boolean(savedReceipt && observation?.evidence_receipt === savedReceipt);
@@ -76,6 +89,7 @@ export function CyberspaceObservationPreview({
     if (certificateMode === certificate) return;
     setCertificateMode(certificate);
     setProviderId("");
+    setProductMode("presence");
     setObservation(null);
     setLookupError("");
   }
@@ -87,7 +101,13 @@ export function CyberspaceObservationPreview({
     setObservation(null);
     try {
       setObservation(
-        await api.observeTaskAsset(taskId, assetId, selectedProvider, certificateMode ? fingerprint : undefined),
+        await api.observeTaskAsset(
+          taskId,
+          assetId,
+          selectedProvider,
+          certificateMode ? fingerprint : undefined,
+          !certificateMode && productMode !== "presence" ? productMode : undefined,
+        ),
       );
     } catch (reason) {
       setLookupError(reason instanceof Error ? reason.message : "资产核验失败");
@@ -198,7 +218,16 @@ export function CyberspaceObservationPreview({
               {readyProviders.length > 0 && (
                 <div className="flex flex-wrap gap-2">
                   {!certificateMode && (
-                    <Select value={selectedProvider} onValueChange={setProviderId} disabled={busy}>
+                    <Select
+                      value={selectedProvider}
+                      onValueChange={(value) => {
+                        setProviderId(value);
+                        setProductMode("presence");
+                        setObservation(null);
+                        setLookupError("");
+                      }}
+                      disabled={busy}
+                    >
                       <SelectTrigger aria-label="选择核验供应商">
                         <SelectValue placeholder="选择核验供应商" />
                       </SelectTrigger>
@@ -206,6 +235,29 @@ export function CyberspaceObservationPreview({
                         {readyProviders.map((provider) => (
                           <SelectItem key={provider.id} value={provider.id}>
                             {provider.name}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  )}
+                  {!certificateMode && productModes.length > 0 && (
+                    <Select
+                      value={productMode}
+                      onValueChange={(value) => {
+                        setProductMode(value as CyberspaceProductFingerprintMode | "presence");
+                        setObservation(null);
+                        setLookupError("");
+                      }}
+                      disabled={busy}
+                    >
+                      <SelectTrigger aria-label="选择核验字段">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="presence">仅核验索引记录</SelectItem>
+                        {productModes.map((mode) => (
+                          <SelectItem key={mode} value={mode}>
+                            {productModeLabels[mode]}
                           </SelectItem>
                         ))}
                       </SelectContent>
@@ -240,6 +292,44 @@ export function CyberspaceObservationPreview({
                       观测时间 {observation.observed_at ? new Date(observation.observed_at).toLocaleString() : "未知"}
                     </p>
                   )}
+                  {productMode === "with_icon" &&
+                    observation.status === "unverified" &&
+                    observation.reason !== "response_too_large" && (
+                      <p className="text-muted-foreground">图标哈希是否可用取决于供应商套餐与索引记录。</p>
+                    )}
+                  {productMode !== "presence" && observation.status === "observed" && (
+                    <section className="space-y-1 border-t pt-2">
+                      <h4 className="font-medium">产品指纹</h4>
+                      {observation.product_fingerprints?.length ? (
+                        <ul className="space-y-2">
+                          {observation.product_fingerprints.map((item) => (
+                            <li className="break-words text-muted-foreground" key={JSON.stringify(item)}>
+                              {item.title && <p>标题 {item.title}</p>}
+                              {item.protocol && <p>协议 {item.protocol}</p>}
+                              {item.port && <p>端口 {item.port}</p>}
+                              {item.server && <p>服务端 {item.server}</p>}
+                              {item.icon_hash && (
+                                <p>
+                                  {item.hash_kind} {item.icon_hash}
+                                </p>
+                              )}
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <p className="text-muted-foreground">本次索引记录未返回产品指纹。</p>
+                      )}
+                      {observation.product_fingerprints_truncated && (
+                        <p className="text-muted-foreground">仅显示部分产品指纹。</p>
+                      )}
+                      {productMode === "with_icon" &&
+                        !observation.product_fingerprints_truncated &&
+                        !observation.product_fingerprints?.some((item) => item.icon_hash) && (
+                          <p className="text-muted-foreground">本次索引记录未返回图标哈希。</p>
+                        )}
+                      <p className="text-muted-foreground text-xs">相同指纹可能出现在不同单位，仅作为产品线索。</p>
+                    </section>
+                  )}
                   <div className="flex flex-wrap gap-2">
                     {observation.evidence_receipt && (
                       <Button
@@ -266,6 +356,8 @@ export function CyberspaceObservationPreview({
                           count: observation.count,
                           queried_at: observation.queried_at,
                           observed_at: observation.observed_at ?? null,
+                          product_fingerprints: observation.product_fingerprints,
+                          product_fingerprints_truncated: observation.product_fingerprints_truncated,
                         },
                         null,
                         2,

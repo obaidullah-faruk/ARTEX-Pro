@@ -3460,6 +3460,11 @@ function CreateTaskSheet({
                             自动发现：{provider.discovery_capabilities.join(" / ")}
                           </span>
                         )}
+                        {!!provider.manual_fingerprint_capabilities?.length && (
+                          <span className="text-muted-foreground text-xs">
+                            人工核验：{provider.manual_fingerprint_capabilities.join(" / ")}
+                          </span>
+                        )}
                         {!provider.enabled && (
                           <span className="text-muted-foreground text-xs">
                             {provider.configured ? "已停用" : "未配置"}

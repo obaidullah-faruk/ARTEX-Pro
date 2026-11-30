@@ -743,6 +743,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/tasks/{id}/assets/{assetID}", s.detachTaskAsset)
 	mux.HandleFunc("GET /api/tasks/{id}/assets/{assetID}/cyberspace-preview", s.previewCyberspaceAsset)
 	mux.HandleFunc("POST /api/tasks/{id}/assets/{assetID}/cyberspace-observation", s.lookupCyberspaceAsset)
+	mux.HandleFunc("GET /api/tasks/{id}/cyberspace-candidates", s.listCyberspaceCandidateViews)
 	mux.HandleFunc("GET /api/tasks/{id}/cyberspace-evidence", s.listCyberspaceEvidence)
 	mux.HandleFunc("POST /api/tasks/{id}/cyberspace-evidence", s.saveCyberspaceEvidence)
 	mux.HandleFunc("POST /api/tasks/{id}/cyberspace-review", s.runCyberspaceReview)

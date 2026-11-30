@@ -45,6 +45,7 @@ test("new task requires red-team opt-in before selecting cyberspace providers", 
               asset_lookup_supported: false,
               subdomain_discovery_supported: true,
               discovery_capabilities: ["子域名", "ICP备案主体", "证书持有者组织", "被动服务标题/协议/端口/服务端"],
+              manual_fingerprint_capabilities: ["域名产品指纹", "图标哈希按套餐"],
             },
             {
               id: "hunter_how",
@@ -94,6 +95,7 @@ test("new task requires red-team opt-in before selecting cyberspace providers", 
   ).toBeVisible();
   await expect(dialog.getByText(/FOFA 还提供 ICP、\s*证书组织及被动服务信息/)).toBeVisible();
   await expect(dialog.getByText(/自动发现：子域名 \/ ICP备案主体 \/ 证书持有者组织 \/ 被动服务标题/)).toBeVisible();
+  await expect(dialog.getByText("人工核验：域名产品指纹 / 图标哈希按套餐", { exact: true })).toBeVisible();
 
   const fofa = dialog.getByRole("checkbox", { name: /FOFA/ });
   const hunterHow = dialog.getByRole("checkbox", { name: /hunter\.how/ });
@@ -117,4 +119,154 @@ test("new task requires red-team opt-in before selecting cyberspace providers", 
 
   await expect(dialog).toBeHidden();
   expect(createRequest.body?.cyberspace_provider_ids).toEqual(["fofa"]);
+});
+
+test("task candidate evidence keeps the prior assessment visible after a change", async ({ context, page, baseURL }) => {
+  if (!baseURL) throw new Error("Playwright baseURL is required");
+  const token = randomUUID();
+  await context.addCookies([{ name: authCookieName(new URL(baseURL).port), value: token, url: baseURL }]);
+  await context.addInitScript((value) => localStorage.setItem("artex_token", value), token);
+
+  const previous = {
+    sources: ["fofa"],
+    ownership_evidence: ["same_root_domain"],
+    service_hints: [{ source: "fofa", title: "上次供应商标题" }],
+  };
+  const changedTitle = "<b>变更后的供应商标题</b>";
+  const writes: string[] = [];
+  let changed = false;
+  let reads = 0;
+  await page.route("**/api/**", async (route) => {
+    const request = route.request();
+    const { pathname } = new URL(request.url());
+    if (request.method() !== "GET") writes.push(pathname);
+    if (pathname === "/api/tasks/42") {
+      await route.fulfill({
+        json: {
+          id: "42",
+          name: "合成资产记录",
+          description: "界面回归夹具",
+          goal: "查看历史证据",
+          status: "done",
+          created_at: "2026-11-30T00:00:00Z",
+        },
+      });
+      return;
+    }
+    if (pathname === "/api/tasks/42/cyberspace-candidates") {
+      reads++;
+      await route.fulfill({
+        json: {
+          items: [
+            {
+              candidate_id: "synthetic-candidate-1",
+              domain: "inventory.example.invalid",
+              evidence: changed ? { ...previous, service_hints: [{ source: "fofa", title: changedTitle }] } : previous,
+              last_review: { priority: "low", assessment: "保留已记录的归属线索。", evidence: previous },
+              changed_fields: changed ? ["service_hints"] : [],
+            },
+          ],
+          has_more: false,
+          limit: 50,
+        },
+      });
+      return;
+    }
+    await route.fulfill({ json: {} });
+  });
+
+  await page.goto("/function/tasks/detail?id=42&tab=assets");
+  await page.getByRole("button", { name: "搜索候选", exact: true }).click();
+  const drawer = page.getByRole("dialog", { name: "搜索候选" });
+  await expect(drawer.getByText("已评估", { exact: true })).toBeVisible();
+  const initialReads = reads;
+  changed = true;
+  await drawer.getByRole("button", { name: "刷新" }).click();
+  await expect(drawer.getByText("待复核", { exact: true })).toBeVisible();
+  await drawer.getByText("inventory.example.invalid", { exact: true }).click();
+  await expect(drawer.getByText("供应商观测时间 未知", { exact: true })).toBeVisible();
+  await expect(drawer.getByText(changedTitle, { exact: false })).toBeVisible();
+  await expect(drawer.getByText("保留已记录的归属线索。", { exact: true })).toBeVisible();
+  await drawer.getByText("上次评估保存时的证据", { exact: true }).click();
+  await expect(drawer.getByText("上次供应商标题", { exact: false })).toBeVisible();
+  expect(reads).toBeGreaterThan(initialReads);
+  expect(writes).toEqual([]);
+});
+
+test("registered asset lookup displays a provider fingerprint only after selecting it", async ({ context, page, baseURL }) => {
+  if (!baseURL) throw new Error("Playwright baseURL is required");
+  const token = randomUUID();
+  await context.addCookies([{ name: authCookieName(new URL(baseURL).port), value: token, url: baseURL }]);
+  await context.addInitScript((value) => localStorage.setItem("artex_token", value), token);
+  const domain = "inventory.example.invalid";
+  let lookupMode: unknown;
+  let responseMode: "normal" | "partial" | "oversized" = "normal";
+  await page.route("**/api/**", async (route) => {
+    const { pathname } = new URL(route.request().url());
+    switch (pathname) {
+      case "/api/tasks/42":
+        await route.fulfill({
+          json: {
+            id: "42",
+            name: "合成资产",
+            status: "done",
+            description: domain,
+            goal: "查看资产索引",
+            created_at: "2026-11-30T00:00:00Z",
+          },
+        });
+        break;
+      case "/api/assets":
+        await route.fulfill({ json: { assets: [{ id: 7, type: "root_domain", domain }], total: 1 } });
+        break;
+      case "/api/tasks/42/assets/7/cyberspace-preview":
+        await route.fulfill({
+          json: {
+            domain,
+            providers: [{ id: "fofa", name: "FOFA", lookup_ready: true, product_fingerprint_modes: ["basic", "with_icon"] }],
+          },
+        });
+        break;
+      case "/api/tasks/42/assets/7/cyberspace-observation":
+        lookupMode = route.request().postDataJSON().product_fingerprint_mode;
+        await route.fulfill({
+          json: {
+            provider: "FOFA",
+            status: responseMode === "oversized" ? "unverified" : "observed",
+            reason: responseMode === "oversized" ? "response_too_large" : undefined,
+            queried_at: "2026-11-30T00:00:00Z",
+            product_fingerprints:
+              responseMode === "normal"
+                ? [{ title: "合成产品标题", icon_hash: "-12", hash_kind: "FOFA icon_hash" }]
+                : [{ title: "部分结果" }],
+            product_fingerprints_truncated: responseMode === "partial",
+          },
+        });
+        break;
+      default:
+        await route.fulfill({ json: {} });
+    }
+  });
+
+  await page.goto("/function/tasks/detail?id=42&tab=assets");
+  await page.getByRole("button", { name: `预览域名 ${domain} 的核验范围` }).click();
+  const drawer = page.getByRole("dialog", { name: "域名核验" });
+  await expect(drawer.getByText("仅核验索引记录")).toBeVisible();
+  expect(lookupMode).toBeUndefined();
+  await drawer.getByRole("combobox", { name: "选择核验字段" }).click();
+  await page.getByRole("option", { name: "产品指纹（含图标哈希）", exact: true }).click();
+  await drawer.getByRole("button", { name: "核验域名", exact: true }).click();
+  await expect(drawer.getByText("FOFA icon_hash -12")).toBeVisible();
+  await expect(drawer.getByText("相同指纹可能出现在不同单位，仅作为产品线索。")).toBeVisible();
+  expect(lookupMode).toBe("with_icon");
+
+  responseMode = "partial";
+  await drawer.getByRole("button", { name: "核验域名", exact: true }).click();
+  await expect(drawer.getByText("仅显示部分产品指纹。")).toBeVisible();
+  await expect(drawer.getByText("本次索引记录未返回图标哈希。")).toHaveCount(0);
+
+  responseMode = "oversized";
+  await drawer.getByRole("button", { name: "核验域名", exact: true }).click();
+  await expect(drawer.getByText("供应商回包超过大小上限，无法核验")).toBeVisible();
+  await expect(drawer.getByText("图标哈希是否可用取决于供应商套餐与索引记录。")).toHaveCount(0);
 });

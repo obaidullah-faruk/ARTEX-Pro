@@ -46,6 +46,7 @@ import { taskAssetSourceLabel } from "@/lib/task-assets";
 import type { Asset, CyberspaceTaskEvidence, NewAssetType } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+import { CyberspaceCandidates } from "./cyberspace-candidates";
 import { CyberspaceEvidenceReview, maxSelectedEvidence } from "./cyberspace-evidence-review";
 import { CyberspaceObservationPreview } from "./cyberspace-observation-preview";
 
@@ -361,6 +362,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
     null,
   );
   const [evidenceOpen, setEvidenceOpen] = React.useState(false);
+  const [candidatesOpen, setCandidatesOpen] = React.useState(false);
   const [selectedEvidence, setSelectedEvidence] = React.useState<string[]>([]);
   const [removeTarget, setRemoveTarget] = React.useState<Asset | null>(null);
   const [removing, setRemoving] = React.useState(false);
@@ -512,6 +514,9 @@ export function AssetsTab({ taskId }: { taskId: string }) {
           <p className="text-muted-foreground text-xs">当前任务共关联 {totalAll} 项资产</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" variant="outline" onClick={() => setCandidatesOpen(true)}>
+            搜索候选
+          </Button>
           <Button size="sm" variant="outline" onClick={() => setEvidenceOpen(true)}>
             <ClipboardListIcon data-icon="inline-start" />
             证据研判
@@ -727,6 +732,9 @@ export function AssetsTab({ taskId }: { taskId: string }) {
           }}
           taskId={taskId}
         />
+      )}
+      {candidatesOpen && (
+        <CyberspaceCandidates key={taskId} taskId={taskId} onClose={() => setCandidatesOpen(false)} />
       )}
       {evidenceOpen && (
         <CyberspaceEvidenceReview

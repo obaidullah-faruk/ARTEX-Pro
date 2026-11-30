@@ -15,9 +15,10 @@ import (
 )
 
 type cyberspacePreviewProvider struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	LookupReady bool   `json:"lookup_ready"`
+	ID                      string   `json:"id"`
+	Name                    string   `json:"name"`
+	LookupReady             bool     `json:"lookup_ready"`
+	ProductFingerprintModes []string `json:"product_fingerprint_modes,omitempty"`
 }
 
 type cyberspaceTaskAsset struct {
@@ -71,6 +72,9 @@ func (s *Server) previewCyberspaceAsset(w http.ResponseWriter, r *http.Request) 
 			if certificate {
 				certificateProvider = &info
 			} else {
+				if info.LookupReady {
+					info.ProductFingerprintModes = asset.productFingerprintModes(provider.id)
+				}
 				providers = append(providers, info)
 			}
 		}

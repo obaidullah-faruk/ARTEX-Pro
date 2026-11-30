@@ -77,15 +77,17 @@ SELECT 1 FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL)`
 		if err != nil {
 			return fmt.Errorf("encode candidate service hints: %w", err)
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO task_cyberspace_candidates
-(id,task_id,domain,icp,sources,relation,ownership_evidence,service_hints)
-VALUES($1::uuid,$2,$3,$4,$5,$6,$7,$8::jsonb)
+		_, err = tx.ExecContext(ctx, `INSERT INTO task_cyberspace_candidates AS c
+(id,task_id,domain,icp,sources,relation,ownership_evidence,service_hints,collected_at)
+VALUES($1::uuid,$2,$3,$4,$5,$6,$7,$8::jsonb,now())
 ON CONFLICT(task_id,domain) DO UPDATE SET
-  icp=COALESCE(NULLIF(EXCLUDED.icp,''),task_cyberspace_candidates.icp),
-  sources=ARRAY(SELECT DISTINCT value FROM unnest(task_cyberspace_candidates.sources || EXCLUDED.sources) AS value ORDER BY value),
-  relation=CASE WHEN EXCLUDED.relation='' THEN task_cyberspace_candidates.relation ELSE EXCLUDED.relation END,
-  ownership_evidence=ARRAY(SELECT DISTINCT value FROM unnest(task_cyberspace_candidates.ownership_evidence || EXCLUDED.ownership_evidence) AS value ORDER BY value),
-  service_hints=CASE WHEN jsonb_array_length(EXCLUDED.service_hints)>0 THEN EXCLUDED.service_hints ELSE task_cyberspace_candidates.service_hints END,
+  icp=COALESCE(NULLIF(EXCLUDED.icp,''),c.icp),
+  sources=ARRAY(SELECT DISTINCT value FROM unnest(c.sources || EXCLUDED.sources) AS value ORDER BY value),
+  relation=CASE WHEN EXCLUDED.relation='' THEN c.relation ELSE EXCLUDED.relation END,
+  ownership_evidence=ARRAY(SELECT DISTINCT value FROM unnest(c.ownership_evidence || EXCLUDED.ownership_evidence) AS value ORDER BY value),
+  service_hints=CASE WHEN jsonb_array_length(EXCLUDED.service_hints)>0 THEN EXCLUDED.service_hints ELSE c.service_hints END,
+  collected_at=EXCLUDED.collected_at,
+  last_review=`+candidateStoredReviewSQL+`,
   priority='',assessment='',updated_at=now()`, candidate.ID, taskID, candidate.Domain, candidate.ICP, candidate.Sources, candidate.Relation, candidate.OwnershipEvidence, string(serviceHints))
 		if err != nil {
 			return fmt.Errorf("save cyberspace candidate %q: %w", candidate.Domain, err)
@@ -182,8 +184,9 @@ func (d *DB) UpdateTaskCyberspaceCandidateReviews(ctx context.Context, taskID in
 		if review.ID == "" || (review.Priority != "high" && review.Priority != "medium" && review.Priority != "low") || review.Assessment == "" || len(review.Assessment) > 2000 {
 			return fmt.Errorf("invalid candidate review")
 		}
-		result, err := tx.ExecContext(ctx, `UPDATE task_cyberspace_candidates
-SET priority=$3,assessment=$4,updated_at=now()
+		result, err := tx.ExecContext(ctx, `UPDATE task_cyberspace_candidates AS c
+SET priority=$3,assessment=$4,updated_at=now(),
+    last_review=jsonb_build_object('priority',$3::text,'assessment',$4::text,'recorded_at',now(),'evidence',`+candidateEvidenceSQL+`)
 WHERE task_id=$1 AND id=$2::uuid AND scheduled_at IS NULL`, taskID, review.ID, review.Priority, review.Assessment)
 		if err != nil {
 			return err

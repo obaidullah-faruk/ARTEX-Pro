@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
@@ -63,6 +64,15 @@ type ToolSet struct {
 	// auto-scope hook (insertAssets) is skipped, and add_task_scope/list_untested_assets
 	// are filtered out of the agent's tool list. The scope field stays regardless.
 	coverageDisabled bool
+	// approvedServices only exists for an approved_services cyberspace intent. It
+	// feeds the profile-aware request tool; full_asset runs intentionally leave it
+	// empty so their normal testing capability is unchanged.
+	approvedServices []approvedTaskService
+	// wafProbeResults makes a successful wafw00f probe idempotent for one Work.
+	// Repeating its active fingerprint requests would add detection noise without
+	// producing additional evidence for the same service.
+	wafProbeMu      sync.Mutex
+	wafProbeResults map[string]WAFW00FProbeResult
 	// ownerNode is the exploration node that writes attach to: assets this run
 	// touches get anchored to it as lineage/provenance (NOT visibility — the asset
 	// graph is global and shared). Worker = its claimed intent; planner = begin root.
@@ -175,6 +185,10 @@ func (t *ToolSet) SetTaskID(id int64) { t.taskID = id }
 // either way, because task_scope is the task's range boundary (the filter basis for
 // asset queries), not merely a coverage denominator.
 func (t *ToolSet) SetCoverageEnabled(enabled bool) { t.coverageDisabled = !enabled }
+
+func (t *ToolSet) SetApprovedTaskServices(services []approvedTaskService) {
+	t.approvedServices = append([]approvedTaskService(nil), services...)
+}
 
 // CoverageDisabled reports whether the coverage feature is off for this task.
 func (t *ToolSet) CoverageDisabled() bool { return t.coverageDisabled }

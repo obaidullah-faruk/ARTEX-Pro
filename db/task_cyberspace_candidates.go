@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -13,6 +14,9 @@ const (
 	MaxTaskCyberspaceCandidatePage  = 50
 	MaxTaskCyberspaceReviewBatch    = 100
 	MaxTaskCyberspaceScheduledBatch = 20
+
+	TaskCyberspaceExecutionFullAsset        = "full_asset"
+	TaskCyberspaceExecutionApprovedServices = "approved_services"
 )
 
 type TaskCyberspaceCandidate struct {
@@ -24,23 +28,55 @@ type TaskCyberspaceCandidate struct {
 	OwnershipEvidence []string                    `json:"ownership_evidence"`
 	ServiceHints      []TaskCyberspaceServiceHint `json:"service_hints,omitempty"`
 	RelatedAddresses  []string                    `json:"related_addresses,omitempty"`
+	DNSEvidence       []TaskCyberspaceDNSEvidence `json:"dns_evidence,omitempty"`
+	WAFEvidence       *TaskCyberspaceWAFEvidence  `json:"waf_evidence,omitempty"`
 	Priority          string                      `json:"priority,omitempty"`
 	Assessment        string                      `json:"assessment,omitempty"`
 	HandlingStatus    string                      `json:"handling_status"`
 	HandlingReason    string                      `json:"handling_reason,omitempty"`
+	ExecutionMode     string                      `json:"execution_mode,omitempty"`
 	Scheduled         bool                        `json:"scheduled"`
 }
 
 type TaskCyberspaceServiceHint struct {
-	Source         string `json:"source"`
-	Host           string `json:"host,omitempty"`
-	ConnectAddress string `json:"connect_address,omitempty"`
-	Title          string `json:"title,omitempty"`
-	Server         string `json:"server,omitempty"`
-	Organization   string `json:"organization,omitempty"`
-	ASN            string `json:"asn,omitempty"`
-	Protocol       string `json:"protocol,omitempty"`
-	Port           string `json:"port,omitempty"`
+	Source           string `json:"source"`
+	Host             string `json:"host,omitempty"`
+	ConnectAddress   string `json:"connect_address,omitempty"`
+	Title            string `json:"title,omitempty"`
+	Server           string `json:"server,omitempty"`
+	Organization     string `json:"organization,omitempty"`
+	ASN              string `json:"asn,omitempty"`
+	Protocol         string `json:"protocol,omitempty"`
+	Port             string `json:"port,omitempty"`
+	HTTPHost         string `json:"http_host,omitempty"`
+	TLSMode          string `json:"tls_mode,omitempty"`
+	TLSServerName    string `json:"tls_server_name,omitempty"`
+	AllowInsecureTLS bool   `json:"allow_insecure_tls,omitempty"`
+}
+
+// TaskCyberspaceDNSEvidence preserves the resolution facts used for a candidate
+// decision. This lets later reviewers distinguish a direct address from an edge.
+type TaskCyberspaceDNSEvidence struct {
+	Domain      string    `json:"domain"`
+	Addresses   []string  `json:"addresses,omitempty"`
+	CNAMEChain  []string  `json:"cname_chain,omitempty"`
+	EdgeSignals []string  `json:"edge_signals,omitempty"`
+	ResolvedAt  time.Time `json:"resolved_at"`
+}
+
+// TaskCyberspaceWAFEvidence stores the newest structured WAF observation. The
+// activity trace remains the complete historical record for each observation.
+type TaskCyberspaceWAFEvidence struct {
+	Source       string    `json:"source"`
+	Detected     bool      `json:"detected"`
+	Confirmed    bool      `json:"confirmed"`
+	Fingerprints []string  `json:"fingerprints,omitempty"`
+	Detail       string    `json:"detail,omitempty"`
+	ObservedAt   time.Time `json:"observed_at"`
+}
+
+func ValidTaskCyberspaceExecutionMode(mode string) bool {
+	return mode == TaskCyberspaceExecutionFullAsset || mode == TaskCyberspaceExecutionApprovedServices
 }
 
 type TaskCyberspaceCandidateReview struct {
@@ -95,6 +131,21 @@ SELECT 1 FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL)`
 		if err != nil {
 			return fmt.Errorf("encode candidate related addresses: %w", err)
 		}
+		dnsEvidenceToSave := candidate.DNSEvidence
+		if dnsEvidenceToSave == nil {
+			dnsEvidenceToSave = []TaskCyberspaceDNSEvidence{}
+		}
+		dnsEvidence, err := json.Marshal(dnsEvidenceToSave)
+		if err != nil {
+			return fmt.Errorf("encode candidate DNS evidence: %w", err)
+		}
+		wafEvidence := []byte(`{}`)
+		if candidate.WAFEvidence != nil {
+			wafEvidence, err = json.Marshal(candidate.WAFEvidence)
+			if err != nil {
+				return fmt.Errorf("encode candidate WAF evidence: %w", err)
+			}
+		}
 		handlingStatus := candidate.HandlingStatus
 		if handlingStatus == "" {
 			handlingStatus = "pending"
@@ -102,9 +153,16 @@ SELECT 1 FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL)`
 		if handlingStatus != "pending" && handlingStatus != "auto_accepted" && handlingStatus != "approved" && handlingStatus != "rejected" {
 			return fmt.Errorf("invalid candidate handling status")
 		}
+		executionMode := strings.TrimSpace(candidate.ExecutionMode)
+		if executionMode == "" && handlingStatus == "auto_accepted" {
+			executionMode = TaskCyberspaceExecutionFullAsset
+		}
+		if executionMode != "" && !ValidTaskCyberspaceExecutionMode(executionMode) {
+			return fmt.Errorf("invalid candidate execution mode")
+		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO task_cyberspace_candidates AS c
-(id,task_id,domain,icp,sources,relation,ownership_evidence,service_hints,related_addresses,handling_status,handling_reason,collected_at)
-VALUES($1::uuid,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10,$11,now())
+(id,task_id,domain,icp,sources,relation,ownership_evidence,service_hints,related_addresses,dns_evidence,waf_evidence,handling_status,handling_reason,execution_mode,collected_at)
+VALUES($1::uuid,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10::jsonb,$11::jsonb,$12,$13,$14,now())
 ON CONFLICT(task_id,domain) DO UPDATE SET
   icp=COALESCE(NULLIF(EXCLUDED.icp,''),c.icp),
   sources=ARRAY(SELECT DISTINCT value FROM unnest(c.sources || EXCLUDED.sources) AS value ORDER BY value),
@@ -114,17 +172,20 @@ ON CONFLICT(task_id,domain) DO UPDATE SET
     FROM jsonb_array_elements(c.service_hints || EXCLUDED.service_hints) AS item(value)),
   related_addresses=(SELECT COALESCE(jsonb_agg(DISTINCT value ORDER BY value),'[]'::jsonb)
     FROM jsonb_array_elements(c.related_addresses || EXCLUDED.related_addresses) AS item(value)),
+	  dns_evidence=(SELECT COALESCE(jsonb_agg(DISTINCT value ORDER BY value),'[]'::jsonb)
+	    FROM jsonb_array_elements(c.dns_evidence || EXCLUDED.dns_evidence) AS item(value)),
   handling_status=CASE WHEN EXCLUDED.sources @> ARRAY['task_egress']::text[] THEN 'pending'
     WHEN c.handling_status='pending' THEN EXCLUDED.handling_status ELSE c.handling_status END,
   handling_reason=CASE WHEN EXCLUDED.sources @> ARRAY['task_egress']::text[] AND EXCLUDED.handling_reason<>'' THEN EXCLUDED.handling_reason
     WHEN c.handling_status='pending' AND EXCLUDED.handling_reason<>'' THEN EXCLUDED.handling_reason ELSE c.handling_reason END,
+	  execution_mode=CASE WHEN EXCLUDED.execution_mode<>'' AND (c.execution_mode='' OR c.handling_status='pending') THEN EXCLUDED.execution_mode ELSE c.execution_mode END,
   scheduled_at=CASE WHEN EXCLUDED.sources @> ARRAY['task_egress']::text[] THEN NULL ELSE c.scheduled_at END,
   result_review_status=CASE WHEN EXCLUDED.sources @> ARRAY['task_egress']::text[] THEN NULL ELSE c.result_review_status END,
   result_review_reason=CASE WHEN EXCLUDED.sources @> ARRAY['task_egress']::text[] THEN '' ELSE c.result_review_reason END,
   result_reviewed_at=CASE WHEN EXCLUDED.sources @> ARRAY['task_egress']::text[] THEN NULL ELSE c.result_reviewed_at END,
   collected_at=EXCLUDED.collected_at,
   last_review=`+candidateStoredReviewSQL+`,
-	priority='',assessment='',updated_at=now()`, candidate.ID, taskID, candidate.Domain, candidate.ICP, candidate.Sources, candidate.Relation, candidate.OwnershipEvidence, string(serviceHints), string(relatedAddresses), handlingStatus, candidate.HandlingReason)
+	priority='',assessment='',updated_at=now()`, candidate.ID, taskID, candidate.Domain, candidate.ICP, candidate.Sources, candidate.Relation, candidate.OwnershipEvidence, string(serviceHints), string(relatedAddresses), string(dnsEvidence), string(wafEvidence), handlingStatus, candidate.HandlingReason, executionMode)
 		if err != nil {
 			return fmt.Errorf("save cyberspace candidate %q: %w", candidate.Domain, err)
 		}
@@ -143,8 +204,10 @@ func (s *AssetStore) SaveTaskCyberspaceEgressCandidate(ctx context.Context, task
 	}
 	return s.db.SaveTaskCyberspaceCandidates(ctx, taskID, []TaskCyberspaceCandidate{{
 		ID: uuid.NewString(), Domain: host, Sources: []string{"task_egress"},
-		ServiceHints:   []TaskCyberspaceServiceHint{{Source: "task_egress", Host: host, Port: fmt.Sprint(port), Protocol: scheme}},
-		HandlingStatus: "pending", HandlingReason: reason,
+		// 出口连接只证明 Work 曾尝试访问该服务，不能作为目标单位的归属证据。
+		OwnershipEvidence: []string{"task_egress_unverified"},
+		ServiceHints:      []TaskCyberspaceServiceHint{{Source: "task_egress", Host: host, Port: fmt.Sprint(port), Protocol: scheme}},
+		HandlingStatus:    "pending", HandlingReason: reason,
 	}})
 }
 
@@ -164,7 +227,7 @@ func (d *DB) ListTaskCyberspaceCandidates(ctx context.Context, taskID int64, lim
 	}
 	rows, err := d.QueryContext(ctx, `SELECT id::text,domain,icp,
 COALESCE(array_to_json(sources)::text,'[]'),relation,
-COALESCE(array_to_json(ownership_evidence)::text,'[]'),COALESCE(service_hints::text,'[]'),COALESCE(related_addresses::text,'[]'),priority,assessment,handling_status,handling_reason,
+COALESCE(array_to_json(ownership_evidence)::text,'[]'),COALESCE(service_hints::text,'[]'),COALESCE(related_addresses::text,'[]'),COALESCE(dns_evidence::text,'[]'),COALESCE(waf_evidence::text,'{}'),priority,assessment,handling_status,handling_reason,execution_mode,
 (scheduled_at IS NOT NULL)
 FROM task_cyberspace_candidates
 WHERE task_id=$1 AND scheduled_at IS NULL AND handling_status='pending'
@@ -178,8 +241,8 @@ LIMIT $2 OFFSET $3`, taskID, limit, offset)
 	items := make([]TaskCyberspaceCandidate, 0)
 	for rows.Next() {
 		var item TaskCyberspaceCandidate
-		var sourcesJSON, evidenceJSON, serviceHintsJSON, relatedAddressesJSON string
-		if err := rows.Scan(&item.ID, &item.Domain, &item.ICP, &sourcesJSON, &item.Relation, &evidenceJSON, &serviceHintsJSON, &relatedAddressesJSON, &item.Priority, &item.Assessment, &item.HandlingStatus, &item.HandlingReason, &item.Scheduled); err != nil {
+		var sourcesJSON, evidenceJSON, serviceHintsJSON, relatedAddressesJSON, dnsEvidenceJSON, wafEvidenceJSON string
+		if err := rows.Scan(&item.ID, &item.Domain, &item.ICP, &sourcesJSON, &item.Relation, &evidenceJSON, &serviceHintsJSON, &relatedAddressesJSON, &dnsEvidenceJSON, &wafEvidenceJSON, &item.Priority, &item.Assessment, &item.HandlingStatus, &item.HandlingReason, &item.ExecutionMode, &item.Scheduled); err != nil {
 			return nil, 0, err
 		}
 		if err := json.Unmarshal([]byte(sourcesJSON), &item.Sources); err != nil {
@@ -194,6 +257,14 @@ LIMIT $2 OFFSET $3`, taskID, limit, offset)
 		if err := json.Unmarshal([]byte(relatedAddressesJSON), &item.RelatedAddresses); err != nil {
 			return nil, 0, fmt.Errorf("decode candidate related addresses: %w", err)
 		}
+		if err := json.Unmarshal([]byte(dnsEvidenceJSON), &item.DNSEvidence); err != nil {
+			return nil, 0, fmt.Errorf("decode candidate DNS evidence: %w", err)
+		}
+		if wafEvidenceJSON != "{}" {
+			if err := json.Unmarshal([]byte(wafEvidenceJSON), &item.WAFEvidence); err != nil {
+				return nil, 0, fmt.Errorf("decode candidate WAF evidence: %w", err)
+			}
+		}
 		items = append(items, item)
 	}
 	return items, total, rows.Err()
@@ -201,15 +272,15 @@ LIMIT $2 OFFSET $3`, taskID, limit, offset)
 
 func (d *DB) GetTaskCyberspaceCandidate(ctx context.Context, taskID int64, candidateID string) (TaskCyberspaceCandidate, error) {
 	var item TaskCyberspaceCandidate
-	var sourcesJSON, evidenceJSON, serviceHintsJSON, relatedAddressesJSON string
+	var sourcesJSON, evidenceJSON, serviceHintsJSON, relatedAddressesJSON, dnsEvidenceJSON, wafEvidenceJSON string
 	err := d.QueryRowContext(ctx, `SELECT id::text,domain,icp,
 COALESCE(array_to_json(sources)::text,'[]'),relation,
-COALESCE(array_to_json(ownership_evidence)::text,'[]'),COALESCE(service_hints::text,'[]'),COALESCE(related_addresses::text,'[]'),priority,assessment,handling_status,handling_reason,
+COALESCE(array_to_json(ownership_evidence)::text,'[]'),COALESCE(service_hints::text,'[]'),COALESCE(related_addresses::text,'[]'),COALESCE(dns_evidence::text,'[]'),COALESCE(waf_evidence::text,'{}'),priority,assessment,handling_status,handling_reason,execution_mode,
 (scheduled_at IS NOT NULL)
 FROM task_cyberspace_candidates
 	WHERE task_id=$1 AND id=$2::uuid AND scheduled_at IS NULL AND handling_status='pending'`, taskID, candidateID).Scan(
 		&item.ID, &item.Domain, &item.ICP, &sourcesJSON, &item.Relation,
-		&evidenceJSON, &serviceHintsJSON, &relatedAddressesJSON, &item.Priority, &item.Assessment, &item.HandlingStatus, &item.HandlingReason, &item.Scheduled,
+		&evidenceJSON, &serviceHintsJSON, &relatedAddressesJSON, &dnsEvidenceJSON, &wafEvidenceJSON, &item.Priority, &item.Assessment, &item.HandlingStatus, &item.HandlingReason, &item.ExecutionMode, &item.Scheduled,
 	)
 	if err != nil {
 		return TaskCyberspaceCandidate{}, err
@@ -226,18 +297,32 @@ FROM task_cyberspace_candidates
 	if err := json.Unmarshal([]byte(relatedAddressesJSON), &item.RelatedAddresses); err != nil {
 		return TaskCyberspaceCandidate{}, fmt.Errorf("decode candidate related addresses: %w", err)
 	}
+	if err := json.Unmarshal([]byte(dnsEvidenceJSON), &item.DNSEvidence); err != nil {
+		return TaskCyberspaceCandidate{}, fmt.Errorf("decode candidate DNS evidence: %w", err)
+	}
+	if wafEvidenceJSON != "{}" {
+		if err := json.Unmarshal([]byte(wafEvidenceJSON), &item.WAFEvidence); err != nil {
+			return TaskCyberspaceCandidate{}, fmt.Errorf("decode candidate WAF evidence: %w", err)
+		}
+	}
 	return item, nil
 }
 
-func (d *DB) SetTaskCyberspaceCandidateDecision(ctx context.Context, taskID int64, candidateID, status, reason string) error {
+func (d *DB) SetTaskCyberspaceCandidateDecision(ctx context.Context, taskID int64, candidateID, status, executionMode, reason string) error {
 	if taskID <= 0 || candidateID == "" || (status != "approved" && status != "rejected" && status != "auto_accepted") || len(reason) > 2000 {
 		return fmt.Errorf("invalid candidate decision")
 	}
+	executionMode = strings.TrimSpace(executionMode)
+	if status == "rejected" {
+		executionMode = ""
+	} else if !ValidTaskCyberspaceExecutionMode(executionMode) {
+		return fmt.Errorf("invalid candidate execution mode")
+	}
 	result, err := d.ExecContext(ctx, `UPDATE task_cyberspace_candidates
-SET handling_status=$3,handling_reason=$4,
+SET handling_status=$3,handling_reason=$4,execution_mode=$5,
     scheduled_at=CASE WHEN $3 IN ('approved','auto_accepted') THEN COALESCE(scheduled_at,now()) ELSE scheduled_at END,
     updated_at=now()
-WHERE task_id=$1 AND id=$2::uuid AND scheduled_at IS NULL AND handling_status='pending'`, taskID, candidateID, status, reason)
+WHERE task_id=$1 AND id=$2::uuid AND scheduled_at IS NULL AND handling_status='pending'`, taskID, candidateID, status, reason, executionMode)
 	if err != nil {
 		return err
 	}
@@ -267,14 +352,15 @@ WHERE c.task_id=$1 AND c.id=$2::uuid
     WHERE t.id=c.task_id AND n.kind='intent' AND n.payload->>'source'='cyberspace_search'
       AND (a.domain=c.domain OR a.ip=c.domain OR n.payload->>'candidate_domain'=c.domain)
   )
-  AND NOT EXISTS (
+	  AND NOT EXISTS (
     SELECT 1 FROM tasks t
     JOIN exploration_nodes n ON n.exploration_id=t.exploration_id
     JOIN exploration_anchors ea ON ea.node_id=n.id
     JOIN assets a ON a.id=ea.asset_id
     WHERE t.id=c.task_id AND n.kind='intent' AND n.payload->>'source'='cyberspace_search'
       AND (a.domain=c.domain OR a.ip=c.domain OR n.payload->>'candidate_domain'=c.domain)
-      AND n.state NOT IN ('exhausted','blocked','stopped')
+	      AND n.state NOT IN ('done','exhausted','blocked','stopped')
+	      AND NOT (n.state='paused' AND n.blocked_reason='waf_confirmed_block')
   )
   AND ($3 <> 'confirmed' OR NOT EXISTS (
     SELECT 1 FROM tasks t
@@ -283,7 +369,7 @@ WHERE c.task_id=$1 AND c.id=$2::uuid
     JOIN assets a ON a.id=ea.asset_id
     WHERE t.id=c.task_id AND n.kind='intent' AND n.payload->>'source'='cyberspace_search'
       AND (a.domain=c.domain OR a.ip=c.domain OR n.payload->>'candidate_domain'=c.domain)
-      AND n.state IN ('blocked','stopped')
+	      AND n.state <> 'done'
   ))`, taskID, candidateID, status, strings.TrimSpace(reason))
 	if err != nil {
 		return err
@@ -294,6 +380,34 @@ WHERE c.task_id=$1 AND c.id=$2::uuid
 	}
 	if changed != 1 {
 		return fmt.Errorf("candidate is unavailable or its test has not finished")
+	}
+	return nil
+}
+
+// SaveTaskCyberspaceCandidateWAFEvidence records the current WAF posture without
+// changing the approval or test state. A detection is a traffic-shaping signal,
+// not proof that the target can no longer be tested.
+func (d *DB) SaveTaskCyberspaceCandidateWAFEvidence(ctx context.Context, taskID int64, domain string, evidence TaskCyberspaceWAFEvidence) error {
+	domain = strings.TrimSpace(domain)
+	if taskID <= 0 || domain == "" || evidence.Source == "" || evidence.ObservedAt.IsZero() {
+		return fmt.Errorf("invalid cyberspace WAF evidence")
+	}
+	raw, err := json.Marshal(evidence)
+	if err != nil {
+		return fmt.Errorf("encode cyberspace WAF evidence: %w", err)
+	}
+	result, err := d.ExecContext(ctx, `UPDATE task_cyberspace_candidates
+SET waf_evidence=$3::jsonb,updated_at=now()
+WHERE task_id=$1 AND domain=$2`, taskID, domain, string(raw))
+	if err != nil {
+		return err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed != 1 {
+		return fmt.Errorf("cyberspace candidate is unavailable")
 	}
 	return nil
 }

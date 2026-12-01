@@ -33,6 +33,7 @@ import type {
   CyberspaceProductFingerprintMode,
   CyberspaceSearchConfig,
   CyberspaceSearchProvider,
+	CyberspaceDiscoveryRun,
   CyberspaceTaskCandidatePage,
   CyberspaceTaskEvidence,
   CyberspaceTaskReview,
@@ -600,16 +601,36 @@ export const api = {
     ),
   taskCyberspaceCandidates: (taskId: string, offset: number) =>
     get<CyberspaceTaskCandidatePage>(`/tasks/${encodeURIComponent(taskId)}/cyberspace-candidates?offset=${offset}`),
+  taskCyberspaceDiscoveryRuns: (taskId: string, refresh = 0) =>
+    get<{ items: CyberspaceDiscoveryRun[] }>(
+      `/tasks/${encodeURIComponent(taskId)}/cyberspace-discovery-runs?refresh=${encodeURIComponent(String(refresh))}`,
+    ),
+  retryTaskCyberspaceDiscovery: (taskId: string) =>
+    post<{ queued: boolean }>(`/tasks/${encodeURIComponent(taskId)}/cyberspace-discovery/retry`),
   decideTaskCyberspaceCandidate: (
     taskId: string,
     candidateId: string,
     decision: "approve" | "reject",
     reason: string,
     serviceHintIndexes: number[] = [],
+    executionMode: "full_asset" | "approved_services" = "approved_services",
+    serviceProfiles: Array<{
+      index: number;
+      http_host?: string;
+      tls_mode?: "auto" | "none" | "explicit";
+      tls_server_name?: string;
+      allow_insecure_tls?: boolean;
+    }> = [],
   ) =>
     post<{ candidate_id: string; handling_status: string; created_test_intents?: number }>(
       `/tasks/${encodeURIComponent(taskId)}/cyberspace-candidates/${encodeURIComponent(candidateId)}/decision`,
-      { decision, reason, service_hint_indexes: serviceHintIndexes },
+      {
+        decision,
+        reason,
+        execution_mode: executionMode,
+        service_hint_indexes: serviceHintIndexes,
+        service_profiles: serviceProfiles,
+      },
     ),
   reviewTaskCyberspaceCandidateResult: (
     taskId: string,

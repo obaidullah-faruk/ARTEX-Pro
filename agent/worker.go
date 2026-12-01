@@ -387,6 +387,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx := NewToolSet(ts, name)
 	tsx.SetFindingRecorder(w.findingRecorder)
 	tsx.SetTaskID(taskID)
+	approvedServices := approvedTaskServiceProfiles(intent)
+	tsx.SetApprovedTaskServices(approvedServices)
 	coverageEnabled := as == nil || as.CoverageEnabled(taskID)
 	tsx.SetCoverageEnabled(coverageEnabled)
 	if as != nil {
@@ -423,7 +425,12 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
 	sysBody := workerSystem(runProxyAddr, w.proxyCACert, w.workDir, runDir)
 	if networkRestricted {
-		sysBody += "\n\n【红队专项执行约束】使用完整测试工具链完成当前意图。只测试已确认资产：域名 Web 测试始终按域名 Host/SNI 发起；CDN、WAF 与共享入口 IP 仅作关联地址，禁止把它们作为独立 IP 扫描目标。不得绕过任务出口、拦截规则或 WAF 暂停状态。"
+		sysBody += "\n\n【红队专项执行约束】使用完整测试工具链完成当前意图。只测试已确认资产；CDN、WAF 与共享入口 IP 仅作关联地址，禁止把它们作为独立 IP 扫描目标。不得绕过任务出口、拦截规则或 WAF 暂停状态。"
+		if len(approvedServices) == 0 {
+			sysBody += "域名 Web 测试按域名 Host/SNI 发起。"
+		} else {
+			sysBody += renderApprovedServiceProfiles(approvedServices)
+		}
 	}
 	if w.wantConstraints() {
 		sysBody += constraintBlock(ts) // 操作约束(若有)注入系统提示,worker 执行时严格遵守

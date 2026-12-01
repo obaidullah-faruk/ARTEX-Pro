@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/norma/harness"
@@ -169,10 +170,6 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{},
 		taskAgents:     map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
-	s.engine.SetSafetyPauseHandler(func(taskID string) {
-		s.cancelTaskChat(taskID, agent.AbortChatWAFBlocked)
-		s.goBackground(s.reconcileConcurrency)
-	})
 	s.cyberspace = newCyberspaceSearch(m.pg, dataDir)
 	if !m.registerServer(s) {
 		s.Close()
@@ -311,6 +308,13 @@ func (s *Server) restoreTaskRuntimes() {
 		// owns them) so they re-claim instead of spinning forever in the UI.
 		if n, _ := t.Store.ResetRunningIntents(); n > 0 {
 			log.Printf("[engine] task %s 重置 %d 个残留 running 意图为 open", t.ID, n)
+		}
+		if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil && taskID > 0 && s.cyberspace != nil && s.cyberspace.db != nil {
+			if n, err := s.cyberspace.db.RecoverTaskCyberspaceDiscoveryRuns(s.ctx, taskID); err != nil {
+				log.Printf("[cyberspace-discovery] task %s 恢复发现记录失败: %v", t.ID, err)
+			} else if n > 0 {
+				log.Printf("[cyberspace-discovery] task %s 将 %d 条中断发现记录标记为可人工重试", t.ID, n)
+			}
 		}
 		if lifecycle.Paused {
 			s.engine.Pause(t.ID, agent.AbortPausedOnReload)
@@ -751,6 +755,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/cyberspace-candidates", s.listCyberspaceCandidateViews)
 	mux.HandleFunc("POST /api/tasks/{id}/cyberspace-candidates/{candidate_id}/decision", s.decideCyberspaceCandidate)
 	mux.HandleFunc("POST /api/tasks/{id}/cyberspace-candidates/{candidate_id}/result-review", s.reviewCyberspaceCandidateResult)
+	mux.HandleFunc("GET /api/tasks/{id}/cyberspace-discovery-runs", s.listTaskCyberspaceDiscoveryRuns)
+	mux.HandleFunc("POST /api/tasks/{id}/cyberspace-discovery/retry", s.retryTaskCyberspaceDiscovery)
 	mux.HandleFunc("GET /api/tasks/{id}/cyberspace-evidence", s.listCyberspaceEvidence)
 	mux.HandleFunc("POST /api/tasks/{id}/cyberspace-evidence", s.saveCyberspaceEvidence)
 	mux.HandleFunc("POST /api/tasks/{id}/cyberspace-review", s.runCyberspaceReview)
@@ -3980,9 +3986,28 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 				if selectedErr != nil || authorizationErr != nil {
 					log.Printf("[waf-pause] task %s: 主 Agent 无法确认红队专项状态: selection=%v authorization=%v", t.ID, selectedErr, authorizationErr)
 				} else if selected && authorized {
+					var detectionNoted sync.Once
+					var defenseDetected atomic.Bool
 					hooks = steerHooks{
 						inner: t.Guard.Hooks(),
-						onWAF: func(tool string) { s.engine.pauseForWAF(t, 0, tool) },
+						onWAF: func(tool string, signal wafSignal) {
+							if signal.Detected {
+								defenseDetected.Store(true)
+							}
+							if !signal.Confirmed && signal.BlockingResponse && defenseDetected.Load() {
+								signal.Confirmed = true
+								signal.Detected = true
+							}
+							if !signal.Detected {
+								return
+							}
+							if signal.Confirmed {
+								s.engine.noteWAFRisk(t, 0, tool, signal)
+								s.cancelTaskChat(t.ID, agent.AbortChatWAFBlocked)
+								return
+							}
+							detectionNoted.Do(func() { s.engine.noteWAFRisk(t, 0, tool, signal) })
+						},
 					}
 				}
 			}

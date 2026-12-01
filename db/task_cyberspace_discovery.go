@@ -155,7 +155,7 @@ SET task_ids = ARRAY(SELECT DISTINCT unnest(task_ids || ARRAY[$2::bigint]))
 		}
 		sourceSummary := "被动发现"
 		if containsDiscoveryEvidence(candidate.Sources, "task_egress") {
-			sourceSummary = "任务网络出口拦截候选，经成员复核后纳入"
+			sourceSummary = "任务网络出口拦截候选，经人工复核后纳入"
 		}
 		if len(candidate.Sources) > 0 {
 			sourceSummary += ":" + strings.Join(candidate.Sources, ",")
@@ -182,7 +182,7 @@ SET task_ids = ARRAY(SELECT DISTINCT unnest(task_ids || ARRAY[$2::bigint]))
 		} else if containsDiscoveryEvidence(candidate.OwnershipEvidence, "certificate_subject_org_match") {
 			reason += "，证书持有者组织与目标域名匹配"
 		} else if containsDiscoveryEvidence(candidate.OwnershipEvidence, "human_confirmed_ownership") {
-			reason += "，任务成员已人工确认归属"
+			reason += "，已人工确认归属"
 		} else if insideBoundary {
 			reason += "，位于原始目标根域名边界内"
 		}

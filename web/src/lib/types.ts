@@ -992,8 +992,19 @@ export interface CyberspaceCandidateEvidence {
     asn?: string;
     protocol?: string;
     port?: string;
+    http_host?: string;
+    tls_mode?: "auto" | "none" | "explicit";
+    tls_server_name?: string;
+    allow_insecure_tls?: boolean;
   }[];
   related_addresses?: string[];
+  dns_evidence?: {
+    domain: string;
+    addresses?: string[];
+    cname_chain?: string[];
+    edge_signals?: string[];
+    resolved_at?: string;
+  }[];
 }
 
 export interface CyberspaceTaskCandidate {
@@ -1010,20 +1021,43 @@ export interface CyberspaceTaskCandidate {
   changed_fields?: ("sources" | "ownership" | "service_hints")[];
   handling_status: "pending" | "auto_accepted" | "approved" | "rejected";
   handling_reason?: string;
+  execution_mode?: "full_asset" | "approved_services";
   authorization_matched: boolean;
   authorization_reason: string;
-  test_state: "not_scheduled" | "queued" | "running" | "completed" | "needs_review";
+  test_state: "not_scheduled" | "queued" | "running" | "paused" | "waf_paused" | "completed" | "needs_review";
+  test_reason?: string;
   finding_count: number;
   finding_summaries?: string[];
   result_review_status?: "confirmed" | "follow_up";
   result_review_reason?: string;
   result_reviewed_at?: string;
+  waf_evidence?: {
+    source: string;
+    detected: boolean;
+    confirmed: boolean;
+    fingerprints?: string[];
+    detail?: string;
+    observed_at?: string;
+  };
 }
 
 export interface CyberspaceTaskCandidatePage {
   items: CyberspaceTaskCandidate[];
   has_more: boolean;
   limit: number;
+}
+
+export interface CyberspaceDiscoveryRun {
+  id: number;
+  task_id: number;
+  target: string;
+  providers: string[];
+  state: "running" | "completed" | "partial" | "failed";
+  attempt: number;
+  warnings?: string[];
+  last_error?: string;
+  started_at: string;
+  completed_at?: string;
 }
 
 export interface CyberspaceCitedText {

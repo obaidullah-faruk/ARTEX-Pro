@@ -105,14 +105,18 @@ func (t *ToolSet) matchesApprovedCyberspaceService(item assetInputItem) (bool, b
 		return false, false, fmt.Errorf("cyberspace intent is unavailable")
 	}
 	var payload struct {
-		Source       string                         `json:"source"`
-		ServiceHints []db.TaskCyberspaceServiceHint `json:"service_hints"`
+		Source        string                         `json:"source"`
+		ExecutionMode string                         `json:"execution_mode"`
+		ServiceHints  []db.TaskCyberspaceServiceHint `json:"service_hints"`
 	}
 	if err := json.Unmarshal(node.Payload, &payload); err != nil {
 		return false, false, err
 	}
-	if payload.Source != "cyberspace_search" || len(payload.ServiceHints) == 0 {
+	if payload.Source != "cyberspace_search" || payload.ExecutionMode != db.TaskCyberspaceExecutionApprovedServices {
 		return false, false, nil
+	}
+	if len(payload.ServiceHints) == 0 {
+		return false, true, nil
 	}
 	if strings.TrimSpace(item.URL) == "" {
 		return false, true, nil
@@ -360,7 +364,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 							continue
 						}
 						if restricted && !serviceAllowed {
-							errs = append(errs, errEntry{Index: i, Error: "红队专项只允许登记成员批准的具体服务"})
+							errs = append(errs, errEntry{Index: i, Error: "红队专项只允许登记人工确认的具体服务"})
 							continue
 						}
 					}
@@ -768,7 +772,7 @@ func splitLines(s string) []string {
 
 // WorkerTools returns the tool set for a work agent.
 func (t *ToolSet) WorkerTools() []actool.CoreTool {
-	return []actool.CoreTool{
+	tools := []actool.CoreTool{
 		// list_findings 保留：报漏洞前先查本任务已确认漏洞，避免重复上报同一漏洞。
 		t.listFindings(),
 		t.addFinding(), t.recordFact(),
@@ -784,6 +788,13 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// 以下工具仍【不给】worker，只留给 planner/main（读上下文、跨 work 复盘是规划职责，
 		// worker 只做单条意图的执行与写回）：list_facts / list_companies / list_worker_traces。
 	}
+	if len(t.approvedServices) > 0 {
+		tools = append(tools, t.approvedServiceRequest(), t.wafw00fProbe())
+	} else if t.taskID > 0 && t.as != nil {
+		// 完整资产模式保留原有工具链；wafw00f 自己再按任务授权快照校验 target。
+		tools = append(tools, t.wafw00fProbe())
+	}
+	return tools
 }
 
 // MainAgentTools returns the human-interface tool set.

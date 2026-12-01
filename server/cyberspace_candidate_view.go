@@ -12,6 +12,14 @@ import (
 	"github.com/wpsec/ARTEX-local/db"
 )
 
+type cyberspaceServiceProfileInput struct {
+	Index            int    `json:"index"`
+	HTTPHost         string `json:"http_host"`
+	TLSMode          string `json:"tls_mode"`
+	TLSServerName    string `json:"tls_server_name"`
+	AllowInsecureTLS bool   `json:"allow_insecure_tls"`
+}
+
 func (s *Server) listCyberspaceCandidateViews(w http.ResponseWriter, r *http.Request) {
 	task := s.cyberspaceEvidenceTask(w, r)
 	if task == nil {
@@ -45,9 +53,11 @@ func (s *Server) decideCyberspaceCandidate(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var body struct {
-		Decision           string `json:"decision"`
-		Reason             string `json:"reason"`
-		ServiceHintIndexes []int  `json:"service_hint_indexes"`
+		Decision           string                          `json:"decision"`
+		Reason             string                          `json:"reason"`
+		ExecutionMode      string                          `json:"execution_mode"`
+		ServiceHintIndexes []int                           `json:"service_hint_indexes"`
+		ServiceProfiles    []cyberspaceServiceProfileInput `json:"service_profiles"`
 	}
 	if !decodeCyberspaceRequest(w, r, 8<<10, &body) {
 		writeErr(w, http.StatusBadRequest, "复核内容无效")
@@ -55,6 +65,7 @@ func (s *Server) decideCyberspaceCandidate(w http.ResponseWriter, r *http.Reques
 	}
 	body.Decision = strings.TrimSpace(body.Decision)
 	body.Reason = strings.TrimSpace(body.Reason)
+	body.ExecutionMode = strings.TrimSpace(body.ExecutionMode)
 	if body.Decision != "approve" && body.Decision != "reject" || len([]rune(body.Reason)) < 2 || len([]rune(body.Reason)) > 500 {
 		writeErr(w, http.StatusBadRequest, "请选择批准或排除，并填写 2 到 500 字的复核依据")
 		return
@@ -70,12 +81,31 @@ func (s *Server) decideCyberspaceCandidate(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if body.Decision == "reject" {
-		if err := s.cyberspace.db.SetTaskCyberspaceCandidateDecision(r.Context(), taskID, candidate.ID, "rejected", body.Reason); err != nil {
+		if err := s.cyberspace.db.SetTaskCyberspaceCandidateDecision(r.Context(), taskID, candidate.ID, "rejected", "", body.Reason); err != nil {
 			writeErr(w, http.StatusConflict, "候选状态已变化，请刷新后重试")
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"candidate_id": candidate.ID, "handling_status": "rejected"})
 		return
+	}
+	if body.ExecutionMode == "" {
+		body.ExecutionMode = db.TaskCyberspaceExecutionApprovedServices
+	}
+	if !db.ValidTaskCyberspaceExecutionMode(body.ExecutionMode) {
+		writeErr(w, http.StatusBadRequest, "执行模式必须为完整资产或指定服务")
+		return
+	}
+	profiles := make(map[int]cyberspaceServiceProfileInput, len(body.ServiceProfiles))
+	for _, profile := range body.ServiceProfiles {
+		if profile.Index < 0 || profile.Index >= len(candidate.ServiceHints) {
+			writeErr(w, http.StatusBadRequest, "服务连接画像索引无效")
+			return
+		}
+		if _, exists := profiles[profile.Index]; exists {
+			writeErr(w, http.StatusBadRequest, "服务连接画像重复")
+			return
+		}
+		profiles[profile.Index] = profile
 	}
 	selectedServices := make([]db.TaskCyberspaceServiceHint, 0, len(body.ServiceHintIndexes))
 	seenServices := make(map[int]struct{}, len(body.ServiceHintIndexes))
@@ -111,14 +141,16 @@ func (s *Server) decideCyberspaceCandidate(w http.ResponseWriter, r *http.Reques
 			}
 			service.ConnectAddress = ip.String()
 		}
+		if profile, ok := profiles[index]; ok {
+			if err := applyCyberspaceServiceProfile(&service, profile); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
 		selectedServices = append(selectedServices, service)
 	}
-	if (net.ParseIP(candidate.Domain) != nil || len(candidate.ServiceHints) > 0) && len(selectedServices) == 0 {
+	if body.ExecutionMode == db.TaskCyberspaceExecutionApprovedServices && len(selectedServices) == 0 {
 		writeErr(w, http.StatusBadRequest, "批准服务线索时必须逐项选择需测试的具体服务")
-		return
-	}
-	if !containsCyberspaceEvidence(candidate.OwnershipEvidence, "same_root_domain") && len(selectedServices) == 0 {
-		writeErr(w, http.StatusBadRequest, "跨根域候选必须逐项选择可确认授权覆盖的具体服务")
 		return
 	}
 	authorized, authorizationReason, err := s.cyberspace.db.TaskCyberspaceAuthorizationMatch(r.Context(), taskID, candidate.Domain)
@@ -126,7 +158,7 @@ func (s *Server) decideCyberspaceCandidate(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusServiceUnavailable, "无法重新检查任务授权范围")
 		return
 	}
-	if !authorized && len(selectedServices) == 0 {
+	if !authorized && body.ExecutionMode == db.TaskCyberspaceExecutionFullAsset {
 		writeErr(w, http.StatusForbidden, authorizationReason+"；不能批准测试")
 		return
 	}
@@ -249,30 +281,34 @@ func (s *Server) decideCyberspaceCandidate(w http.ResponseWriter, r *http.Reques
 		}
 		sourceSummary := "网络空间搜索发现的 IP 被动服务候选"
 		if containsCyberspaceEvidence(candidate.Sources, "task_egress") {
-			sourceSummary = "任务网络出口拦截的 IP 服务候选，经成员复核后纳入"
+			sourceSummary = "任务网络出口拦截的 IP 服务候选，经人工复核后纳入"
 		}
 		if err := s.cyberspace.db.Assets().SetTaskAssetSource(taskID, assetID, "cyberspace", sourceSummary, nil); err != nil {
 			writeErr(w, http.StatusInternalServerError, "记录 IP 资产来源失败")
 			return
 		}
 		registered = []db.RegisteredTaskDomain{{Domain: ip.String(), AssetID: assetID}}
-		reviewsByScope[ip.String()] = cyberspaceCandidateReviewInput{CandidateDomain: candidate.Domain, Priority: "medium", Assessment: fmt.Sprintf("任务成员复核：%s", body.Reason), Services: selectedServices}
+		reviewsByScope[ip.String()] = cyberspaceCandidateReviewInput{CandidateDomain: candidate.Domain, Priority: "medium", Assessment: fmt.Sprintf("人工复核：%s", body.Reason), ExecutionMode: body.ExecutionMode, Services: selectedServices}
 	} else if authorized && boundary != "" {
 		evidence := append([]string(nil), candidate.OwnershipEvidence...)
 		evidence = appendUniqueString(evidence, "human_confirmed_ownership")
+		candidateDomain := db.DomainKey(candidate.Domain)
+		if candidateDomain == boundary || strings.HasSuffix(candidateDomain, "."+boundary) {
+			evidence = appendUniqueString(evidence, "same_root_domain")
+		}
 		discovered := db.DiscoveredTaskDomain{
 			Domain: candidate.Domain, ICP: candidate.ICP, Sources: candidate.Sources,
-			Relation: appendRelation(candidate.Relation, "human_member_review"), OwnershipEvidence: evidence,
+			Relation: appendRelation(candidate.Relation, "human_review"), OwnershipEvidence: evidence,
 		}
 		registered, err = s.cyberspace.db.Assets().RegisterDiscoveredTaskDomains(taskID, boundary, []db.DiscoveredTaskDomain{discovered})
 		if err != nil {
 			writeErr(w, http.StatusForbidden, "候选未能通过授权或拦截复核："+err.Error())
 			return
 		}
-		reviewsByScope[candidate.Domain] = cyberspaceCandidateReviewInput{CandidateDomain: candidate.Domain, Priority: "medium", Assessment: fmt.Sprintf("任务成员复核：%s", body.Reason), Services: selectedServices}
+		reviewsByScope[candidate.Domain] = cyberspaceCandidateReviewInput{CandidateDomain: candidate.Domain, Priority: "medium", Assessment: fmt.Sprintf("人工复核：%s", body.Reason), ExecutionMode: body.ExecutionMode, Services: selectedServices}
 	} else {
 		var err error
-		registered, reviewsByScope, err = s.registerReviewedCyberspaceServices(r.Context(), taskID, candidate.Domain, selectedServices, body.Reason)
+		registered, reviewsByScope, err = s.registerReviewedCyberspaceServices(r.Context(), taskID, candidate.Domain, selectedServices, body.ExecutionMode, body.Reason)
 		if err != nil {
 			writeErr(w, http.StatusForbidden, "批准服务未能通过授权或资产登记："+err.Error())
 			return
@@ -283,6 +319,11 @@ func (s *Server) decideCyberspaceCandidate(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	decisionReason := body.Reason
+	if body.ExecutionMode == db.TaskCyberspaceExecutionFullAsset {
+		decisionReason += "；执行模式：完整资产测试"
+	} else {
+		decisionReason += "；执行模式：仅批准服务"
+	}
 	if len(selectedServices) > 0 {
 		serviceLabels := make([]string, 0, len(selectedServices))
 		for _, service := range selectedServices {
@@ -290,7 +331,25 @@ func (s *Server) decideCyberspaceCandidate(w http.ResponseWriter, r *http.Reques
 			if label == "" {
 				label = candidate.Domain
 			}
-			serviceLabels = append(serviceLabels, label+":"+service.Port+"/"+service.Protocol)
+			profile := make([]string, 0, 3)
+			if service.HTTPHost != "" {
+				profile = append(profile, "HTTP Host="+service.HTTPHost)
+			}
+			switch service.TLSMode {
+			case "none":
+				profile = append(profile, "不发送 SNI")
+			case "explicit":
+				profile = append(profile, "SNI="+service.TLSServerName)
+			}
+			if service.AllowInsecureTLS {
+				profile = append(profile, "记录证书校验异常")
+			}
+			if len(profile) > 0 {
+				label += ":" + service.Port + "/" + service.Protocol + "（" + strings.Join(profile, "，") + "）"
+			} else {
+				label += ":" + service.Port + "/" + service.Protocol
+			}
+			serviceLabels = append(serviceLabels, label)
 		}
 		decisionReason += "；批准测试服务：" + strings.Join(serviceLabels, "、")
 	}
@@ -313,7 +372,7 @@ WHERE node.exploration_id=$1 AND node.kind='intent' AND node.payload->>'source'=
 		writeErr(w, http.StatusServiceUnavailable, "已登记候选资产，但测试意图创建失败；候选仍待复核")
 		return
 	}
-	if err := s.cyberspace.db.SetTaskCyberspaceCandidateDecision(r.Context(), taskID, candidate.ID, "approved", decisionReason); err != nil {
+	if err := s.cyberspace.db.SetTaskCyberspaceCandidateDecision(r.Context(), taskID, candidate.ID, "approved", body.ExecutionMode, decisionReason); err != nil {
 		writeErr(w, http.StatusConflict, "测试意图已创建，但候选状态更新失败；刷新任务详情后复核")
 		return
 	}
@@ -323,7 +382,7 @@ WHERE node.exploration_id=$1 AND node.kind='intent' AND node.payload->>'source'=
 	})
 }
 
-func (s *Server) registerReviewedCyberspaceServices(ctx context.Context, taskID int64, candidateDomain string, services []db.TaskCyberspaceServiceHint, reason string) ([]db.RegisteredTaskDomain, map[string]cyberspaceCandidateReviewInput, error) {
+func (s *Server) registerReviewedCyberspaceServices(ctx context.Context, taskID int64, candidateDomain string, services []db.TaskCyberspaceServiceHint, executionMode, reason string) ([]db.RegisteredTaskDomain, map[string]cyberspaceCandidateReviewInput, error) {
 	targetOrder := make([]string, 0, len(services))
 	servicesByTarget := make(map[string][]db.TaskCyberspaceServiceHint, len(services))
 	for _, service := range services {
@@ -409,16 +468,48 @@ func (s *Server) registerReviewedCyberspaceServices(ctx context.Context, taskID 
 		if assetID <= 0 {
 			return nil, nil, fmt.Errorf("服务目标 %q 未能登记为任务资产", target)
 		}
-		summary := fmt.Sprintf("网络空间候选 %s 经成员复核后批准：%s", candidateDomain, reason)
+		summary := fmt.Sprintf("网络空间候选 %s 经人工复核后确认：%s", candidateDomain, reason)
 		if err := assets.SetTaskAssetSource(taskID, assetID, "cyberspace", summary, nil); err != nil {
 			return nil, nil, fmt.Errorf("记录服务资产来源失败: %w", err)
 		}
 		registered = append(registered, db.RegisteredTaskDomain{Domain: target, AssetID: assetID})
 		reviews[target] = cyberspaceCandidateReviewInput{
-			CandidateDomain: candidateDomain, Priority: "medium", Assessment: fmt.Sprintf("任务成员复核：%s", reason), Services: group,
+			CandidateDomain: candidateDomain, Priority: "medium", Assessment: fmt.Sprintf("人工复核：%s", reason), ExecutionMode: executionMode, Services: group,
 		}
 	}
 	return registered, reviews, nil
+}
+
+func applyCyberspaceServiceProfile(service *db.TaskCyberspaceServiceHint, profile cyberspaceServiceProfileInput) error {
+	if service == nil {
+		return fmt.Errorf("服务连接画像无效")
+	}
+	httpHost := strings.TrimSpace(profile.HTTPHost)
+	if httpHost != "" {
+		if ip := net.ParseIP(httpHost); ip != nil {
+			service.HTTPHost = ip.String()
+		} else if service.HTTPHost = db.DomainKey(httpHost); service.HTTPHost == "" {
+			return fmt.Errorf("HTTP Host 必须是有效域名或 IP")
+		}
+	}
+	mode := strings.ToLower(strings.TrimSpace(profile.TLSMode))
+	if mode == "" {
+		mode = "auto"
+	}
+	if mode != "auto" && mode != "none" && mode != "explicit" {
+		return fmt.Errorf("TLS SNI 模式无效")
+	}
+	service.TLSMode = mode
+	service.TLSServerName = ""
+	if mode == "explicit" {
+		serverName := db.DomainKey(profile.TLSServerName)
+		if serverName == "" {
+			return fmt.Errorf("指定 SNI 时必须填写有效域名")
+		}
+		service.TLSServerName = serverName
+	}
+	service.AllowInsecureTLS = profile.AllowInsecureTLS
+	return nil
 }
 
 func cyberspaceServiceScheme(protocol string, port int) string {

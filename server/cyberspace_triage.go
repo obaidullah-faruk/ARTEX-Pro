@@ -74,13 +74,14 @@ type cyberspaceCandidateReviewInput struct {
 	Priority        string                         `json:"priority"`
 	Assessment      string                         `json:"assessment"`
 	Schedule        bool                           `json:"schedule"`
+	ExecutionMode   string                         `json:"execution_mode"`
 	Services        []db.TaskCyberspaceServiceHint `json:"services,omitempty"`
 }
 
 func (s *Server) cyberspaceAttackSurfaceReviewTool() actool.CoreTool {
 	return wrTool(
 		"review_cyberspace_attack_surface_candidates",
-		"保存当前任务候选的优先级分析。该工具不能批准或安排测试；候选必须由任务成员在详情页人工复核后批准。只能传入候选列表返回的 candidate_id，不接受任意域名。必须先加载红队专项 Skill。",
+		"保存当前任务候选的优先级分析。该工具不能批准或安排测试；候选必须在详情页经人工复核后确认。只能传入候选列表返回的 candidate_id，不接受任意域名。必须先加载红队专项 Skill。",
 		objSchema(map[string]any{
 			"reviews": map[string]any{
 				"type": "array", "minItems": 1, "maxItems": db.MaxTaskCyberspaceReviewBatch,
@@ -88,7 +89,7 @@ func (s *Server) cyberspaceAttackSurfaceReviewTool() actool.CoreTool {
 					"candidate_id": strParam("候选列表中的 candidate_id"),
 					"priority":     map[string]any{"type": "string", "enum": []string{"high", "medium", "low"}, "description": "基于现有被动证据评估的测试优先级"},
 					"assessment":   strParam("简要说明证据、预期测试价值和不确定性，最多 500 字符"),
-					"schedule":     map[string]any{"type": "boolean", "description": "保留兼容字段，必须为 false；测试审批由任务成员完成"},
+					"schedule":     map[string]any{"type": "boolean", "description": "保留兼容字段，必须为 false；测试确认由人工复核完成"},
 				}, "candidate_id", "priority", "assessment", "schedule"),
 			},
 		}, "reviews"),
@@ -125,7 +126,7 @@ SELECT 1 FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL
 				item.CandidateID = id.String()
 				item.Assessment = strings.TrimSpace(item.Assessment)
 				if item.Schedule {
-					return actool.Errorf("网络空间候选需要任务成员人工批准，Worker 不能安排测试"), nil
+					return actool.Errorf("网络空间候选需要人工复核确认，Worker 不能安排测试"), nil
 				}
 				if len(item.Assessment) == 0 || len([]rune(item.Assessment)) > 500 ||
 					(item.Priority != "high" && item.Priority != "medium" && item.Priority != "low") ||
@@ -263,8 +264,8 @@ func (s *Server) createCyberspaceCandidateIntents(ctx context.Context, task *Tas
 		servicesToSchedule := make([]db.TaskCyberspaceServiceHint, 0, len(review.Services))
 		if len(review.Services) == 0 && intentExists {
 			for _, service := range []db.TaskCyberspaceServiceHint{
-				{Source: "task_member_approval", Host: asset.Domain, Port: "80", Protocol: "http"},
-				{Source: "task_member_approval", Host: asset.Domain, Port: "443", Protocol: "https"},
+				{Source: "task_human_approval", Host: asset.Domain, Port: "80", Protocol: "http"},
+				{Source: "task_human_approval", Host: asset.Domain, Port: "443", Protocol: "https"},
 			} {
 				if _, exists := existingServices[cyberspaceCandidateServiceKey(service, asset.Domain)]; !exists {
 					servicesToSchedule = append(servicesToSchedule, service)
@@ -285,11 +286,18 @@ func (s *Server) createCyberspaceCandidateIntents(ctx context.Context, task *Tas
 		if len(review.Services) > 0 || intentExists {
 			review.Services = servicesToSchedule
 		}
+		if review.ExecutionMode == "" {
+			review.ExecutionMode = db.TaskCyberspaceExecutionFullAsset
+		}
 		intentSummary := fmt.Sprintf("对网络空间候选资产 %s 执行安全测试（优先级：%s）", asset.Domain, review.Priority)
-		intentSummary += "；按任务授权范围执行完整测试，被动服务记录仅作优先级线索"
+		if review.ExecutionMode == db.TaskCyberspaceExecutionApprovedServices {
+			intentSummary += "；仅测试人工确认的具体服务，不扩展到同主机其他端口或服务"
+		} else {
+			intentSummary += "；按任务授权范围执行完整测试，被动服务记录仅作优先级线索"
+		}
 		intentID, err := task.Store.AddIntent(map[string]any{
 			"summary": intentSummary, "asset_ids": []int64{asset.AssetID}, "source": "cyberspace_search", "scope_host": asset.Domain, "candidate_domain": candidateDomain,
-			"priority": review.Priority, "assessment": review.Assessment, "service_hints": review.Services,
+			"priority": review.Priority, "assessment": review.Assessment, "execution_mode": review.ExecutionMode, "service_hints": review.Services,
 		}, 8, []int64{asset.AssetID}, "cyberspace")
 		if err != nil {
 			log.Printf("[cyberspace-discovery] task %s: 创建域名测试意图失败: %v", task.ID, err)

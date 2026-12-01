@@ -7,14 +7,23 @@ import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
-import type { CyberspaceCandidateEvidence, CyberspaceTaskCandidate, CyberspaceTaskCandidatePage } from "@/lib/types";
+import type {
+  CyberspaceCandidateEvidence,
+  CyberspaceDiscoveryRun,
+  CyberspaceTaskCandidate,
+  CyberspaceTaskCandidatePage,
+} from "@/lib/types";
 
 const providers: Record<string, string> = {
   task_egress: "任务网络出口拦截",
+  // task_member_approval is retained only to render evidence saved before the terminology change.
+  task_member_approval: "人工确认的服务",
+  task_human_approval: "人工确认的服务",
   fofa: "FOFA",
   hunter_qax: "奇安信鹰图",
   hunter_how: "hunter.how",
@@ -34,7 +43,8 @@ const ownership: Record<string, string> = {
   icp_match: "ICP备案匹配",
   certificate_subject_org_match: "证书持有者组织匹配",
   authorized_target_ip: "起始 IP 位于已确认授权范围",
-  human_confirmed_ownership: "任务成员已确认归属",
+  human_confirmed_ownership: "已人工确认归属",
+	task_egress_unverified: "网络出口发现，归属待核实",
 };
 
 const changeLabels = { sources: "搜索来源", ownership: "归属依据", service_hints: "被动服务线索" };
@@ -50,21 +60,45 @@ const relations: Record<string, string> = {
   cname_resolution: "CNAME 解析",
   cname_owned_address: "CNAME 终点归属已确认",
   dns_passive_service: "DNS 地址的被动服务记录",
-  human_member_review: "任务成员复核",
+  human_review: "人工复核",
+  human_member_review: "人工复核",
 };
 const handlingStatuses: Record<string, string> = {
-  pending: "待成员复核",
+  pending: "待人工复核",
   auto_accepted: "已自动纳入测试",
-  approved: "成员已批准",
+  approved: "已人工确认",
   rejected: "已排除",
 };
 const testStates: Record<string, string> = {
   not_scheduled: "尚未入队",
   queued: "等待测试",
   running: "测试中",
+  paused: "测试已暂停",
+  waf_paused: "因 WAF 拦截已暂停",
   completed: "测试已完成",
   needs_review: "测试需复核",
 };
+const executionModes = {
+  full_asset: "完整资产测试",
+  approved_services: "仅批准服务",
+} as const;
+
+type ExecutionMode = keyof typeof executionModes;
+type ServiceProfile = {
+  index: number;
+  http_host: string;
+  tls_mode: "auto" | "none" | "explicit";
+  tls_server_name: string;
+  allow_insecure_tls: boolean;
+};
+
+function defaultServiceProfile(index: number): ServiceProfile {
+  return { index, http_host: "", tls_mode: "auto", tls_server_name: "", allow_insecure_tls: false };
+}
+
+function isHTTPSService(protocol?: string, port?: string): boolean {
+  return protocol?.toLowerCase().includes("https") === true || port === "443" || port === "8443" || port === "9443";
+}
 
 function listLabels(values: string[], labels: Record<string, string>): string {
   return values.map((value) => (Object.hasOwn(labels, value) ? labels[value] : value)).join("、") || "未记录";
@@ -72,6 +106,16 @@ function listLabels(values: string[], labels: Record<string, string>): string {
 
 function displayTime(value?: string): string {
   return value ? new Date(value).toLocaleString() : "未知";
+}
+
+function discoveryRunStateLabel(state: string): string {
+  const labels: Record<string, string> = {
+    completed: "完成",
+    partial: "部分完成，等待重试或人工重试",
+    failed: "失败",
+    running: "执行中",
+  };
+  return labels[state] ?? "执行中";
 }
 
 function EvidenceDetails({ evidence }: { evidence: CyberspaceCandidateEvidence }) {
@@ -134,7 +178,98 @@ function EvidenceDetails({ evidence }: { evidence: CyberspaceCandidateEvidence }
           </p>
         </div>
       )}
+      {!!evidence.dns_evidence?.length && (
+        <div>
+          <dt className="font-medium">DNS 解析证据</dt>
+          <dd>
+            <ul className="space-y-1">
+              {evidence.dns_evidence.map((record) => (
+                <li key={`${record.domain}-${record.resolved_at ?? ""}`}>
+                  <span className="font-mono">{record.domain}</span>
+                  {record.cname_chain?.length ? ` → ${record.cname_chain.join(" → ")}` : " · 直连 A/AAAA"}
+                  {record.addresses?.length ? ` · ${record.addresses.join("、")}` : ""}
+                  {record.edge_signals?.length ? ` · 边缘识别：${record.edge_signals.join("、")}` : ""}
+                  {record.resolved_at ? ` · ${displayTime(record.resolved_at)}` : ""}
+                </li>
+              ))}
+            </ul>
+          </dd>
+        </div>
+      )}
     </dl>
+  );
+}
+
+function ServiceProfileFields({
+  profile,
+	profileID,
+  https,
+  disabled,
+  onChange,
+}: {
+  profile: ServiceProfile;
+	profileID: string;
+  https: boolean;
+  disabled: boolean;
+  onChange: (patch: Partial<ServiceProfile>) => void;
+}) {
+	const httpHostID = `${profileID}-http-host`;
+	const tlsModeID = `${profileID}-tls-mode`;
+	const tlsServerNameID = `${profileID}-tls-server-name`;
+	const insecureTLSID = `${profileID}-allow-insecure-tls`;
+  return (
+    <div className="space-y-2 border-t pt-2 text-xs">
+      <p className="text-muted-foreground">连接画像仅限定本服务。空值表示沿用服务主机；不会因证书异常或缺失 SNI 拒绝测试。</p>
+		<label className="block space-y-1" htmlFor={httpHostID}>
+        <span>HTTP Host（可选）</span>
+        <Input
+		  id={httpHostID}
+          value={profile.http_host}
+          disabled={disabled}
+          onChange={(event) => onChange({ http_host: event.target.value })}
+          placeholder="留空则使用服务主机"
+        />
+      </label>
+      {https && (
+        <>
+		  <label className="block space-y-1" htmlFor={tlsModeID}>
+            <span>TLS SNI</span>
+            <select
+			  id={tlsModeID}
+              value={profile.tls_mode}
+              disabled={disabled}
+              onChange={(event) => onChange({ tls_mode: event.target.value as ServiceProfile["tls_mode"] })}
+              className="h-9 w-full rounded-md border bg-background px-3 text-sm"
+            >
+              <option value="auto">由测试工具决定，可不发送</option>
+              <option value="none">明确不发送 SNI</option>
+              <option value="explicit">指定 SNI</option>
+            </select>
+          </label>
+          {profile.tls_mode === "explicit" && (
+			<label className="block space-y-1" htmlFor={tlsServerNameID}>
+              <span>指定 SNI 域名</span>
+              <Input
+				id={tlsServerNameID}
+                value={profile.tls_server_name}
+                disabled={disabled}
+                onChange={(event) => onChange({ tls_server_name: event.target.value })}
+                placeholder="例如 legacy.example.com"
+              />
+            </label>
+          )}
+		  <label className="flex items-center gap-2" htmlFor={insecureTLSID}>
+            <Checkbox
+			  id={insecureTLSID}
+              checked={profile.allow_insecure_tls}
+              disabled={disabled}
+              onCheckedChange={(checked) => onChange({ allow_insecure_tls: checked === true })}
+            />
+            <span>允许记录证书校验异常后继续测试</span>
+          </label>
+        </>
+      )}
+    </div>
   );
 }
 
@@ -148,25 +283,40 @@ function CandidateRow({
   onDecided: () => void;
 }) {
   const [reason, setReason] = React.useState("");
+  const [executionMode, setExecutionMode] = React.useState<ExecutionMode>("approved_services");
   const [selectedServiceHints, setSelectedServiceHints] = React.useState<number[]>([]);
+  const [serviceProfiles, setServiceProfiles] = React.useState<Record<number, ServiceProfile>>({});
   const [saving, setSaving] = React.useState(false);
   const [resultReviewReason, setResultReviewReason] = React.useState(item.result_review_reason ?? "");
   const [reviewingResult, setReviewingResult] = React.useState(false);
   const review = item.last_review;
   const changed = item.changed_fields ?? [];
   const needsReview = changed.length > 0;
-  const requiresServiceSelection =
-    !item.evidence.ownership_evidence.includes("same_root_domain") ||
-    /^(?:\d{1,3}\.){3}\d{1,3}$|^[0-9a-f]*:[0-9a-f:]+$/i.test(item.domain);
+  const canUseFullAsset = item.authorization_matched;
+  const updateServiceProfile = (index: number, patch: Partial<ServiceProfile>) => {
+    setServiceProfiles((current) => ({ ...current, [index]: { ...(current[index] ?? defaultServiceProfile(index)), ...patch } }));
+  };
+  const selectService = (index: number, checked: boolean) => {
+    setSelectedServiceHints((current) => (checked ? [...current, index] : current.filter((selected) => selected !== index)));
+    if (checked) updateServiceProfile(index, {});
+  };
   async function decide(decision: "approve" | "reject") {
     const explanation = reason.trim();
     if (explanation.length < 2) {
-      toast.error("请填写成员复核依据");
+      toast.error("请填写人工复核依据");
       return;
     }
     setSaving(true);
     try {
-      await api.decideTaskCyberspaceCandidate(taskId, item.candidate_id, decision, explanation, selectedServiceHints);
+      await api.decideTaskCyberspaceCandidate(
+        taskId,
+        item.candidate_id,
+        decision,
+        explanation,
+        selectedServiceHints,
+        executionMode,
+        selectedServiceHints.map((index) => serviceProfiles[index] ?? defaultServiceProfile(index)),
+      );
       toast.success(decision === "approve" ? "候选已批准并加入测试队列" : "候选已排除");
       onDecided();
     } catch (error) {
@@ -214,6 +364,16 @@ function CandidateRow({
               处理状态：{handlingStatuses[item.handling_status] ?? item.handling_status} · 测试状态：
               {testStates[item.test_state] ?? item.test_state}
             </p>
+			{item.test_reason && <p>状态说明：{item.test_reason === "waf_confirmed_block" ? "已确认 WAF 拦截" : item.test_reason}</p>}
+			{item.waf_evidence && (
+			  <p>
+				WAF 证据：{item.waf_evidence.source}
+				{item.waf_evidence.fingerprints?.length ? ` · ${item.waf_evidence.fingerprints.join("、")}` : ""}
+				{item.waf_evidence.confirmed ? " · 已确认拦截" : " · 已进入低噪测试策略"}
+				{item.waf_evidence.observed_at ? ` · ${displayTime(item.waf_evidence.observed_at)}` : ""}
+			  </p>
+			)}
+            {item.execution_mode && <p>执行模式：{executionModes[item.execution_mode]}</p>}
             <p>关联发现数：{item.finding_count}</p>
             {!!item.finding_summaries?.length && (
               <ul className="list-disc space-y-1 pl-5 text-foreground">
@@ -222,12 +382,14 @@ function CandidateRow({
                 ))}
               </ul>
             )}
-            {(item.test_state === "completed" || item.test_state === "needs_review") && (
+            {(item.test_state === "completed" || item.test_state === "needs_review" || item.test_state === "waf_paused") && (
               <section className="mt-3 space-y-2 border-t pt-3 text-foreground">
                 <h4 className="font-medium">测试结果复核</h4>
-                {item.test_state === "needs_review" && (
+	                {(item.test_state === "needs_review" || item.test_state === "waf_paused") && (
                   <p className="text-muted-foreground text-xs">
-                    测试未正常完成，只能标记需要跟进；确认结果需所有测试意图正常完成。
+	                    {item.test_state === "waf_paused"
+	                      ? "检测到明确 WAF 拦截，已暂停当前测试；可记录后续跟进，其他独立资产不受影响。"
+	                      : "测试未正常完成，只能标记需要跟进；确认结果需所有测试意图正常完成。"}
                   </p>
                 )}
                 {item.result_review_status && (
@@ -294,7 +456,7 @@ function CandidateRow({
           {item.handling_status === "pending" && (
             <section className="space-y-2 border-t pt-3">
               <label htmlFor={`candidate-review-${item.candidate_id}`} className="font-medium">
-                成员复核依据
+                人工复核依据
               </label>
               <Textarea
                 id={`candidate-review-${item.candidate_id}`}
@@ -304,40 +466,72 @@ function CandidateRow({
                 placeholder="说明如何确认资产归属、服务价值及授权覆盖"
                 rows={3}
               />
+              <fieldset className="space-y-2">
+                <legend className="font-medium text-sm">执行范围</legend>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    size="sm"
+                    type="button"
+                    variant={executionMode === "full_asset" ? "default" : "outline"}
+                    disabled={saving || !canUseFullAsset}
+                    onClick={() => setExecutionMode("full_asset")}
+                  >
+                    完整资产测试
+                  </Button>
+                  <Button
+                    size="sm"
+                    type="button"
+                    variant={executionMode === "approved_services" ? "default" : "outline"}
+                    disabled={saving}
+                    onClick={() => setExecutionMode("approved_services")}
+                  >
+                    仅批准服务
+                  </Button>
+                </div>
+                <p className="text-muted-foreground text-xs">
+                  {executionMode === "full_asset"
+                    ? "资产已匹配创建任务时确认的授权范围，将保留完整测试能力；CDN/WAF 关联 IP 仍不会升级为可扫描 IP。"
+                    : "只允许下方勾选的域名/IP、协议和端口，不能扩展到同主机其他服务。"}
+                </p>
+                {!canUseFullAsset && <p className="text-muted-foreground text-xs">该候选主机未直接匹配授权范围，只能批准经单项核验的服务。</p>}
+              </fieldset>
               {!!item.evidence.service_hints?.length && (
                 <fieldset className="space-y-2">
                   <legend className="font-medium text-sm">批准纳入测试的具体服务</legend>
                   {item.evidence.service_hints.map((hint, index) => (
-                    <label
-                      htmlFor={`candidate-service-${item.candidate_id}-${index}`}
-                      key={JSON.stringify(hint)}
-                      className="flex items-start gap-2 text-sm"
-                    >
-                      <Checkbox
-                        id={`candidate-service-${item.candidate_id}-${index}`}
-                        checked={selectedServiceHints.includes(index)}
-                        disabled={saving}
-                        onCheckedChange={(checked) =>
-                          setSelectedServiceHints((current) =>
-                            checked === true ? [...current, index] : current.filter((selected) => selected !== index),
-                          )
-                        }
-                      />
-                      <span>
-                        {[
-                          hint.host,
-                          hint.connect_address && `连接地址 ${hint.connect_address}`,
-                          hint.protocol,
-                          hint.port && `端口 ${hint.port}`,
-                          hint.title,
-                          hint.server,
-                          hint.organization && `网络组织 ${hint.organization}`,
-                          hint.asn && `ASN ${hint.asn}`,
-                        ]
-                          .filter(Boolean)
-                          .join(" · ")}
-                      </span>
-                    </label>
+                    <div key={JSON.stringify(hint)} className="space-y-2 rounded-md border p-2">
+                      <label htmlFor={`candidate-service-${item.candidate_id}-${index}`} className="flex items-start gap-2 text-sm">
+                        <Checkbox
+                          id={`candidate-service-${item.candidate_id}-${index}`}
+                          checked={selectedServiceHints.includes(index)}
+                          disabled={saving || executionMode === "full_asset"}
+                          onCheckedChange={(checked) => selectService(index, checked === true)}
+                        />
+                        <span>
+                          {[
+                            hint.host,
+                            hint.connect_address && `连接地址 ${hint.connect_address}`,
+                            hint.protocol,
+                            hint.port && `端口 ${hint.port}`,
+                            hint.title,
+                            hint.server,
+                            hint.organization && `网络组织 ${hint.organization}`,
+                            hint.asn && `ASN ${hint.asn}`,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </span>
+                      </label>
+                      {executionMode === "approved_services" && selectedServiceHints.includes(index) && (
+                        <ServiceProfileFields
+                          profile={serviceProfiles[index] ?? defaultServiceProfile(index)}
+						  profileID={`candidate-service-${item.candidate_id}-${index}`}
+                          https={isHTTPSService(hint.protocol, hint.port)}
+                          disabled={saving}
+                          onChange={(patch) => updateServiceProfile(index, patch)}
+                        />
+                      )}
+                    </div>
                   ))}
                 </fieldset>
               )}
@@ -347,8 +541,8 @@ function CandidateRow({
                   disabled={
                     saving ||
                     reason.trim().length < 2 ||
-                    (requiresServiceSelection && selectedServiceHints.length === 0) ||
-                    (!!item.evidence.service_hints?.length && selectedServiceHints.length === 0)
+                    (executionMode === "full_asset" && !canUseFullAsset) ||
+                    (executionMode === "approved_services" && selectedServiceHints.length === 0)
                   }
                   onClick={() => void decide("approve")}
                 >
@@ -369,7 +563,7 @@ function CandidateRow({
                   候选主机本身未命中授权范围；只能选择主机或连接地址已命中授权范围的具体服务，服务会在提交时由后端再次校验。
                 </p>
               )}
-              {requiresServiceSelection && !item.evidence.service_hints?.length && (
+              {!canUseFullAsset && !item.evidence.service_hints?.length && (
                 <p className="text-muted-foreground text-xs">
                   此候选需要具体服务线索才能批准，当前没有可核验的服务记录。
                 </p>
@@ -385,6 +579,10 @@ function CandidateRow({
 export function CyberspaceCandidates({ taskId, onClose }: { taskId: string; onClose: () => void }) {
   const [request, setRequest] = React.useState({ offset: 0 });
   const [page, setPage] = React.useState<CyberspaceTaskCandidatePage | null>(null);
+	const [runs, setRuns] = React.useState<CyberspaceDiscoveryRun[]>([]);
+	const [discoveryRefresh, setDiscoveryRefresh] = React.useState(0);
+	const [filter, setFilter] = React.useState<"all" | "pending" | "result" | "waf" | "active">("all");
+	const [retryingDiscovery, setRetryingDiscovery] = React.useState(false);
   const [failed, setFailed] = React.useState(false);
   const { offset } = request;
 
@@ -403,11 +601,55 @@ export function CyberspaceCandidates({ taskId, onClose }: { taskId: string; onCl
     };
   }, [taskId, request]);
 
+	React.useEffect(() => {
+		let active = true;
+		api.taskCyberspaceDiscoveryRuns(taskId, discoveryRefresh).then(
+			(result) => {
+				if (active) setRuns(result.items ?? []);
+			},
+			() => {
+				if (active) setRuns([]);
+			},
+		);
+		return () => {
+			active = false;
+		};
+	}, [taskId, discoveryRefresh]);
+
   function load(nextOffset: number) {
     setPage(null);
     setFailed(false);
     setRequest({ offset: nextOffset });
+		setDiscoveryRefresh((current) => current + 1);
   }
+
+	const items = page?.items ?? [];
+	const counts = {
+		pending: items.filter((item) => item.handling_status === "pending" || (item.changed_fields?.length ?? 0) > 0).length,
+		result: items.filter((item) => ["completed", "needs_review", "waf_paused"].includes(item.test_state)).length,
+		waf: items.filter((item) => item.test_state === "waf_paused" || item.waf_evidence?.detected).length,
+		active: items.filter((item) => ["queued", "running", "paused"].includes(item.test_state)).length,
+	};
+	const visibleItems = items.filter((item) => {
+		if (filter === "pending") return item.handling_status === "pending" || (item.changed_fields?.length ?? 0) > 0;
+		if (filter === "result") return ["completed", "needs_review", "waf_paused"].includes(item.test_state);
+		if (filter === "waf") return item.test_state === "waf_paused" || item.waf_evidence?.detected === true;
+		if (filter === "active") return ["queued", "running", "paused"].includes(item.test_state);
+		return true;
+	});
+	const latestRun = runs[0];
+	async function retryDiscovery() {
+		setRetryingDiscovery(true);
+		try {
+			await api.retryTaskCyberspaceDiscovery(taskId);
+			setDiscoveryRefresh((current) => current + 1);
+			toast.success("已安排重新发现，完成后刷新候选队列查看结果");
+		} catch (error) {
+			toast.error(`重新发现安排失败：${(error as Error).message}`);
+		} finally {
+			setRetryingDiscovery(false);
+		}
+	}
 
   return (
     <Sheet open onOpenChange={(open) => !open && onClose()}>
@@ -418,11 +660,37 @@ export function CyberspaceCandidates({ taskId, onClose }: { taskId: string; onCl
         </SheetHeader>
         <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="font-medium text-sm">候选及评估状态</h3>
-            <Button size="sm" variant="outline" onClick={() => load(0)}>
-              刷新
-            </Button>
+	            <h3 className="font-medium text-sm">集中复核队列</h3>
+	            <div className="flex gap-2">
+				  <Button size="sm" variant="outline" disabled={retryingDiscovery} onClick={() => void retryDiscovery()}>
+					{retryingDiscovery && <Spinner data-icon="inline-start" />}
+					重新发现
+				  </Button>
+				  <Button size="sm" variant="outline" onClick={() => load(0)}>
+					刷新
+				  </Button>
+				</div>
           </div>
+		  {latestRun && (
+			<div className="rounded-md border p-2 text-muted-foreground text-xs">
+			  最近发现：{discoveryRunStateLabel(latestRun.state)}
+			  · 第 {latestRun.attempt} 次 · {displayTime(latestRun.completed_at ?? latestRun.started_at)}
+			  {latestRun.warnings?.length ? ` · ${latestRun.warnings.join("；")}` : ""}
+			</div>
+		  )}
+		  <div className="flex flex-wrap gap-2">
+			{([
+			  ["all", `全部 ${items.length}`],
+			  ["pending", `待复核 ${counts.pending}`],
+			  ["result", `结果复核 ${counts.result}`],
+			  ["waf", `WAF ${counts.waf}`],
+			  ["active", `执行中 ${counts.active}`],
+			] as const).map(([value, label]) => (
+			  <Button key={value} size="sm" variant={filter === value ? "default" : "outline"} onClick={() => setFilter(value)}>
+				{label}
+			  </Button>
+			))}
+		  </div>
           {failed && (
             <p role="alert" className="text-destructive text-sm">
               无法读取搜索候选，请刷新重试。
@@ -434,13 +702,14 @@ export function CyberspaceCandidates({ taskId, onClose }: { taskId: string; onCl
             </div>
           )}
           {page && page.items.length === 0 && <p className="text-muted-foreground text-sm">当前任务暂无搜索候选。</p>}
-          {page && page.items.length > 0 && (
+	          {page && visibleItems.length > 0 && (
             <ul className="space-y-2">
-              {page.items.map((item) => (
+	              {visibleItems.map((item) => (
                 <CandidateRow key={item.candidate_id} item={item} taskId={taskId} onDecided={() => load(0)} />
               ))}
             </ul>
           )}
+		  {page && items.length > 0 && visibleItems.length === 0 && <p className="text-muted-foreground text-sm">当前筛选条件下没有候选。</p>}
           {page && (offset > 0 || page.has_more) && (
             <div className="flex flex-wrap items-center justify-between gap-2">
               <Button

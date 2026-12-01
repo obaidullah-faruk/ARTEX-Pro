@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -103,10 +104,6 @@ type Engine struct {
 	paused   sync.Map // taskID -> bool, user-paused (planner + workers idle but loops alive)
 	deleting sync.Map // taskID -> bool, delete barrier (no new task-owned writes)
 	dropCnt  sync.Map // taskID -> *int64, running count of dropped (unpersistable) activity records
-	// safetyPauseMu serializes automatic safety pauses so concurrent Works cannot
-	// undo each other's pause after only one persistence attempt wins.
-	safetyPauseMu      sync.Mutex
-	safetyPauseHandler func(taskID string)
 
 	// deleteMu makes installing the delete barrier atomic with registering a new
 	// task operation. Once BeginDelete returns, every admitted writer is reflected
@@ -187,69 +184,138 @@ func (e *Engine) Pause(taskID string, cause error) {
 	e.cancelExec(taskID, cause)
 }
 
-// SetSafetyPauseHandler installs the server-level cleanup that must happen after
-// an automatic pause has committed, such as releasing a concurrency slot.
-func (e *Engine) SetSafetyPauseHandler(handler func(taskID string)) {
-	e.safetyPauseMu.Lock()
-	defer e.safetyPauseMu.Unlock()
-	e.safetyPauseHandler = handler
+var reWAFBlockSignal = regexp.MustCompile(`(?is)(?:\b(?:waf|web application firewall|cloudflare|akamai|imperva|incapsula|sucuri|mod_security|safeline|aliyun[ -]?waf|aws[ -]?waf|f5[ -]?(?:asm|advanced waf)|fortiweb)\b.{0,240}\b(?:block(?:ed)?|challenge|captcha|denied|forbidden|rate[ -]?limit)\b|\b(?:cf-mitigated|x-sucuri-block|attention required|security (?:check|challenge))\b)`)
+var reWAFDetectionSignal = regexp.MustCompile(`(?i)\b(?:wafw00f|waf|web application firewall|cloudflare|akamai|imperva|incapsula|sucuri|mod_security|safeline|aliyun[ -]?waf|aws[ -]?waf|fortiweb)\b`)
+var reHTTPBlockStatus = regexp.MustCompile(`(?i)(?:\bHTTP/\d(?:\.\d)?\s+(?:403|429)\b|\bstatus(?:\s*code)?\s*[:=]?\s*(?:403|429)\b)`)
+var reNetworkBashInput = regexp.MustCompile(`(?i)(?:\b(?:curl|wget|httpx|nuclei|ffuf|gobuster|feroxbuster|dirsearch|nikto|nmap|masscan|sqlmap|zap|burp|netcat|nc|wafw00f)\b|\b(?:requests|urllib|http\.client)\b)`)
+
+type wafSignal struct {
+	Detected         bool
+	Confirmed        bool
+	BlockingResponse bool
+	Source           string
+	Fingerprints     []string
+	Detail           string
 }
 
-var reWAFBlockSignal = regexp.MustCompile(`(?is)(?:\b(?:waf|web application firewall|cloudflare|akamai|imperva|incapsula|sucuri|mod_security|safeline|aliyun[ -]?waf|aws[ -]?waf|f5[ -]?(?:asm|advanced waf)|fortiweb)\b.{0,240}\b(?:block(?:ed)?|challenge|captcha|denied|forbidden|rate[ -]?limit)\b|\b(?:cf-mitigated|x-sucuri-block|attention required|security (?:check|challenge)|too many requests|rate[ -]?limit(?:ed| exceeded)?)\b)`)
-var reNetworkBashInput = regexp.MustCompile(`(?i)(?:\b(?:curl|wget|httpx|nuclei|ffuf|gobuster|feroxbuster|dirsearch|nikto|nmap|masscan|sqlmap|zap|burp|netcat|nc)\b|\b(?:requests|urllib|http\.client)\b)`)
+const wafConfirmedBlockReason = "waf_confirmed_block"
 
-func taskWAFBlockSignal(name string, input, result []byte) bool {
+func taskWAFSignal(name string, input, result []byte) (wafSignal, bool) {
 	tool := strings.ToLower(strings.TrimSpace(name))
+	if tool == "detect_wafw00f" {
+		return wafw00fSignal(result)
+	}
 	if tool == "bash" {
 		if !reNetworkBashInput.Match(input) {
-			return false
+			return wafSignal{}, false
 		}
-	} else if !strings.Contains(tool, "http") && !strings.Contains(tool, "browser") && !strings.Contains(tool, "web") {
-		return false
+	} else if !strings.Contains(tool, "http") && !strings.Contains(tool, "browser") && !strings.Contains(tool, "web") && !strings.Contains(tool, "waf") {
+		return wafSignal{}, false
 	}
 	const maximumInspectionBytes = 64 << 10
 	if len(result) > maximumInspectionBytes {
 		result = result[:maximumInspectionBytes]
 	}
-	return reWAFBlockSignal.Match(result)
+	confirmed := reWAFBlockSignal.Match(result)
+	detected := confirmed || reWAFDetectionSignal.Match(result) || strings.Contains(tool, "wafw00f")
+	blockingResponse := reHTTPBlockStatus.Match(result)
+	return wafSignal{Detected: detected, Confirmed: confirmed, BlockingResponse: blockingResponse, Source: "runtime_observation"}, detected || blockingResponse
 }
 
-// pauseForWAF persists an automatic safety pause before returning control to the
-// agent loop. The Work context is cancelled first so sibling Works stop making
-// requests while the lifecycle write is in flight.
-func (e *Engine) pauseForWAF(t *Task, intentID int64, tool string) {
-	if e == nil || e.m == nil || t == nil {
+type wafw00fSignalResult struct {
+	Source       string   `json:"source"`
+	Available    bool     `json:"available"`
+	Detected     bool     `json:"detected"`
+	Fingerprints []string `json:"fingerprints"`
+	TriggerURLs  []string `json:"trigger_urls"`
+}
+
+func wafw00fSignal(raw []byte) (wafSignal, bool) {
+	var result wafw00fSignalResult
+	if err := json.Unmarshal(raw, &result); err != nil || result.Source != "wafw00f" || !result.Available {
+		return wafSignal{}, false
+	}
+	if !result.Detected {
+		return wafSignal{}, false
+	}
+	detail := "wafw00f 已识别 WAF 指纹"
+	if len(result.TriggerURLs) > 0 {
+		detail += "；触发地址 " + strings.Join(result.TriggerURLs, "、")
+	}
+	return wafSignal{Detected: true, Source: "wafw00f", Fingerprints: result.Fingerprints, Detail: detail}, true
+}
+
+func taskWAFBlockSignal(name string, input, result []byte) bool {
+	signal, ok := taskWAFSignal(name, input, result)
+	return ok && signal.Confirmed
+}
+
+func (e *Engine) noteWAFRisk(t *Task, intentID int64, tool string, signal wafSignal) {
+	if e == nil || t == nil || !signal.Detected {
 		return
 	}
-	e.safetyPauseMu.Lock()
-	defer e.safetyPauseMu.Unlock()
-	lifecycle := t.lifecycleSnapshot()
-	if e.IsDeleting(t.ID) || isTerminalStatus(lifecycle.Status) || lifecycle.Paused {
-		return
+	summary := "识别到 WAF 或防护特征，已提示当前 Work 降低重复与并发请求、优先保存已获取成果；检测本身不会暂停测试。"
+	if signal.Confirmed {
+		summary = "已确认目标的 WAF、挑战页或访问频率控制阻断当前测试；已保存活动证据并暂停受影响的 Worker，其他独立资产可继续执行。"
 	}
-	e.Pause(t.ID, agent.AbortWAFBlocked)
-	if err := e.m.ApplyTaskPause(t.ID); err != nil {
-		// A concurrent user pause is already durable and must never be undone.
-		if !t.lifecycleSnapshot().Paused {
-			e.Resume(t)
-		}
-		log.Printf("[waf-pause] task %s: 持久化自动暂停失败: %v", t.ID, err)
-		return
-	}
-	activity := db.Activity{
-		Worker:  "system",
-		Kind:    "text",
-		Tool:    tool,
-		IsError: true,
-		Summary: "检测到 WAF、挑战页或访问频率拦截信号，已暂停自动测试；请由操作员核对授权、测试窗口和测试节奏后手动恢复。系统不会自动规避拦截或重试。",
-	}
+	metadata, _ := json.Marshal(map[string]any{
+		"source": signal.Source, "fingerprints": signal.Fingerprints, "detail": signal.Detail,
+		"confirmed": signal.Confirmed, "blocking_response": signal.BlockingResponse,
+	})
+	activity := db.Activity{Worker: "system", Kind: "text", Tool: tool, IsError: signal.Confirmed, Summary: summary, Metadata: metadata}
 	if intentID > 0 {
 		activity.NodeID = &intentID
 	}
 	e.emitActivity(t, activity)
-	if e.safetyPauseHandler != nil {
-		e.safetyPauseHandler(t.ID)
+	e.persistCandidateWAFSignal(t, intentID, tool, signal)
+}
+
+func (e *Engine) persistCandidateWAFSignal(t *Task, intentID int64, tool string, signal wafSignal) {
+	if e == nil || e.m == nil || e.m.pg == nil || t == nil || intentID <= 0 || !signal.Detected {
+		return
 	}
+	node, err := t.Store.GetNode(intentID)
+	if err != nil || node == nil {
+		return
+	}
+	var payload struct {
+		CandidateDomain string `json:"candidate_domain"`
+	}
+	if json.Unmarshal(node.Payload, &payload) != nil || strings.TrimSpace(payload.CandidateDomain) == "" {
+		return
+	}
+	taskID, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil || taskID <= 0 {
+		return
+	}
+	detail := signal.Detail
+	if detail == "" {
+		detail = "由 " + tool + " 识别到防护特征"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := e.m.pg.SaveTaskCyberspaceCandidateWAFEvidence(ctx, taskID, payload.CandidateDomain, db.TaskCyberspaceWAFEvidence{
+		Source: signal.Source, Detected: signal.Detected, Confirmed: signal.Confirmed,
+		Fingerprints: signal.Fingerprints, Detail: detail, ObservedAt: time.Now().UTC(),
+	}); err != nil {
+		log.Printf("[waf-risk] task %s candidate %q: 保存 WAF 证据失败: %v", t.ID, payload.CandidateDomain, err)
+	}
+}
+
+func (e *Engine) pauseWorkForWAF(t *Task, intentID int64, tool string, signal wafSignal) {
+	if e == nil || t == nil || intentID <= 0 || !signal.Confirmed {
+		return
+	}
+	e.workMu.Lock()
+	run := e.work[intentID]
+	if run == nil || run.action != "" {
+		e.workMu.Unlock()
+		return
+	}
+	run.action = "waf_pause"
+	run.cancel(agent.AbortWorkWAFBlocked)
+	e.workMu.Unlock()
+	e.noteWAFRisk(t, intentID, tool, signal)
 }
 
 // BeginDelete installs an execution barrier before task data/files are removed.
@@ -612,6 +678,17 @@ func transitionIntentState(store *db.ExplorationStore, intentID int64, expected,
 	return nil
 }
 
+func transitionIntentStateWithReason(store *db.ExplorationStore, intentID int64, expected, state, reason string) error {
+	changed, err := store.CompareAndSetIntentStateWithReason(intentID, expected, state, reason)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		return fmt.Errorf("%w: 意图 %d 不再是 %s 状态", db.ErrIntentStateConflict, intentID, expected)
+	}
+	return nil
+}
+
 // SteerWork queues a mid-run course-correction for the work running intentID (the
 // planner's steer_work tool). The worker delivers it before its next tool call and
 // re-plans — no kill. Errors if no work is currently running that intent.
@@ -656,7 +733,7 @@ func (e *Engine) drainSteer(intentID int64) (string, bool) {
 type steerHooks struct {
 	inner harness.HookRunner
 	drain func() (string, bool)
-	onWAF func(tool string)
+	onWAF func(tool string, signal wafSignal)
 	// nudges 是本条意图已注入的空转续跑次数，上限 limit。指针:harness 持有的是
 	// steerHooks 的值拷贝，计数必须共享同一份。
 	nudges *atomic.Int64
@@ -718,8 +795,10 @@ func (h steerHooks) PostToolUse(ctx context.Context, name string, input, result 
 	if h.inner != nil {
 		h.inner.PostToolUse(ctx, name, input, result, isErr)
 	}
-	if h.onWAF != nil && taskWAFBlockSignal(name, input, result) {
-		h.onWAF(name)
+	if h.onWAF != nil {
+		if signal, ok := taskWAFSignal(name, input, result); ok {
+			h.onWAF(name, signal)
+		}
 	}
 }
 
@@ -1164,7 +1243,30 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		if selectErr != nil || authorizationErr != nil {
 			log.Printf("[waf-pause] task %s: 无法确认红队专项状态: selection=%v authorization=%v", t.ID, selectErr, authorizationErr)
 		} else if selected && authorized {
-			hooks.onWAF = func(tool string) { e.pauseForWAF(t, iid, tool) }
+			var detectionNoted sync.Once
+			var defenseDetected atomic.Bool
+			hooks.onWAF = func(tool string, signal wafSignal) {
+				if signal.Detected {
+					defenseDetected.Store(true)
+				}
+				if !signal.Confirmed && signal.BlockingResponse && defenseDetected.Load() {
+					signal.Confirmed = true
+					signal.Detected = true
+				}
+				if !signal.Detected {
+					return
+				}
+				if signal.Confirmed {
+					e.pauseWorkForWAF(t, iid, tool, signal)
+					return
+				}
+				detectionNoted.Do(func() {
+					e.noteWAFRisk(t, iid, tool, signal)
+					if err := e.SteerWork(iid, "已识别目标存在 WAF 或防护特征。继续已授权的测试时降低重复和并发请求，优先记录已获取的证据与成果；不要试图绕过防护。确认实际封禁前不要暂停整项任务。"); err != nil {
+						log.Printf("[waf-risk] task %s intent #%d: 写入降噪提示失败: %v", t.ID, iid, err)
+					}
+				})
+			}
 		}
 	}
 	e.BeginLLMCall(t.ID)
@@ -1225,6 +1327,16 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 			return true
 		}
 		log.Printf("[worker %s] task %s 意图 #%d 已暂停", name, t.ID, intent.ID)
+		e.touch(t.ID)
+		return true
+	}
+	if action == "waf_pause" {
+		controlErr = transitionIntentStateWithReason(t.Store, intent.ID, "running", "paused", wafConfirmedBlockReason)
+		if controlErr != nil {
+			log.Printf("[waf-risk] task %s intent #%d 暂停状态落库失败: %v", t.ID, intent.ID, controlErr)
+			return true
+		}
+		log.Printf("[waf-risk] task %s intent #%d 因确认拦截暂停", t.ID, intent.ID)
 		e.touch(t.ID)
 		return true
 	}

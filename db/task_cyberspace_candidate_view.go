@@ -11,7 +11,7 @@ import (
 const candidateEvidenceSQL = `jsonb_build_object(
   'icp', c.icp, 'sources', c.sources, 'relation', c.relation,
   'ownership_evidence', c.ownership_evidence, 'service_hints', c.service_hints,
-  'related_addresses', c.related_addresses)`
+  'related_addresses', c.related_addresses, 'dns_evidence', c.dns_evidence)`
 
 // Carry pre-upgrade reviews forward before another discovery can replace their evidence.
 const candidateStoredReviewSQL = `COALESCE(c.last_review, CASE WHEN c.assessment <> '' THEN
@@ -25,6 +25,7 @@ type TaskCyberspaceCandidateEvidence struct {
 	OwnershipEvidence []string                    `json:"ownership_evidence"`
 	ServiceHints      []TaskCyberspaceServiceHint `json:"service_hints,omitempty"`
 	RelatedAddresses  []string                    `json:"related_addresses,omitempty"`
+	DNSEvidence       []TaskCyberspaceDNSEvidence `json:"dns_evidence,omitempty"`
 }
 
 type TaskCyberspaceCandidateReviewSnapshot struct {
@@ -43,31 +44,44 @@ type TaskCyberspaceCandidateView struct {
 	ChangedFields        []string                               `json:"changed_fields,omitempty"`
 	HandlingStatus       string                                 `json:"handling_status"`
 	HandlingReason       string                                 `json:"handling_reason,omitempty"`
+	ExecutionMode        string                                 `json:"execution_mode,omitempty"`
 	AuthorizationMatched bool                                   `json:"authorization_matched"`
 	AuthorizationReason  string                                 `json:"authorization_reason"`
 	TestState            string                                 `json:"test_state"`
+	TestReason           string                                 `json:"test_reason,omitempty"`
 	FindingCount         int                                    `json:"finding_count"`
 	FindingSummaries     []string                               `json:"finding_summaries,omitempty"`
 	ResultReviewStatus   string                                 `json:"result_review_status,omitempty"`
 	ResultReviewReason   string                                 `json:"result_review_reason,omitempty"`
 	ResultReviewedAt     *time.Time                             `json:"result_reviewed_at,omitempty"`
+	WAFEvidence          *TaskCyberspaceWAFEvidence             `json:"waf_evidence,omitempty"`
 }
 
 func (d *DB) TaskCyberspaceCandidateViews(ctx context.Context, taskID int64, offset int) ([]TaskCyberspaceCandidateView, bool, error) {
-	rows, err := d.QueryContext(ctx, `SELECT c.id::text, c.domain, c.collected_at, `+candidateEvidenceSQL+`, `+candidateStoredReviewSQL+`,
-c.handling_status,c.handling_reason,
-COALESCE((SELECT CASE
+	rows, err := d.QueryContext(ctx, `SELECT c.id::text, c.domain, c.collected_at, `+candidateEvidenceSQL+`, `+candidateStoredReviewSQL+`, c.waf_evidence,
+c.handling_status,c.handling_reason,c.execution_mode,
+	COALESCE((SELECT CASE
   WHEN bool_or(n.state='running') THEN 'running'
-  WHEN bool_or(n.state IN ('open','paused')) THEN 'queued'
-  WHEN bool_or(n.state IN ('blocked','stopped')) THEN 'needs_review'
-  WHEN bool_or(n.state='exhausted') THEN 'completed'
+	  WHEN bool_or(n.state='paused' AND n.blocked_reason='waf_confirmed_block') THEN 'waf_paused'
+	  WHEN bool_or(n.state='paused') THEN 'paused'
+	  WHEN bool_or(n.state='open') THEN 'queued'
+	  WHEN bool_or(n.state IN ('blocked','stopped','exhausted')) THEN 'needs_review'
+	  WHEN bool_or(n.state='done') THEN 'completed'
   ELSE 'not_scheduled' END
  FROM exploration_anchors ea
 	 JOIN assets a ON a.id=ea.asset_id
  JOIN exploration_nodes n ON n.id=ea.node_id AND n.exploration_id=t.exploration_id
 	 WHERE n.kind='intent' AND n.payload->>'source'='cyberspace_search'
 	   AND (a.domain=c.domain OR a.ip=c.domain OR n.payload->>'candidate_domain'=c.domain)), 'not_scheduled'),
-COALESCE((SELECT count(DISTINCT n.id)
+	COALESCE((SELECT n.blocked_reason
+	 FROM exploration_anchors ea
+	 JOIN assets a ON a.id=ea.asset_id
+	 JOIN exploration_nodes n ON n.id=ea.node_id AND n.exploration_id=t.exploration_id
+	 WHERE n.kind='intent' AND n.payload->>'source'='cyberspace_search'
+	   AND n.state='paused' AND n.blocked_reason <> ''
+	   AND (a.domain=c.domain OR a.ip=c.domain OR n.payload->>'candidate_domain'=c.domain)
+	 ORDER BY n.id DESC LIMIT 1), ''),
+	COALESCE((SELECT count(DISTINCT n.id)
  FROM exploration_anchors ea
 	 JOIN assets a ON a.id=ea.asset_id
  JOIN exploration_nodes n ON n.id=ea.node_id AND n.exploration_id=t.exploration_id
@@ -95,9 +109,9 @@ OR EXISTS(SELECT 1 FROM jsonb_array_elements(COALESCE(c.service_hints,'[]'::json
 	     OR (auth.kind IN ('ip','cidr') AND auth.net >>= try_inet(hint->>'connect_address')))
 	OR EXISTS(SELECT 1 FROM task_redteam_authorization_scopes auth
 	  WHERE auth.task_id=c.task_id AND auth.kind='root_domain' AND (
-	    (c.relation LIKE '%direct_dns_address%' AND c.ownership_evidence ? 'dns_a_record')
-	    OR (c.relation LIKE '%cname_owned_address%' AND c.ownership_evidence ? 'dns_cname'
-	      AND (c.ownership_evidence ? 'icp_match' OR c.ownership_evidence ? 'certificate_subject_org_match'))
+	    (c.relation LIKE '%direct_dns_address%' AND c.ownership_evidence @> ARRAY['dns_a_record']::text[])
+	    OR (c.relation LIKE '%cname_owned_address%' AND c.ownership_evidence @> ARRAY['dns_cname']::text[]
+	      AND (c.ownership_evidence @> ARRAY['icp_match']::text[] OR c.ownership_evidence @> ARRAY['certificate_subject_org_match']::text[]))
 	  )),
 COALESCE((SELECT CASE auth.kind
   WHEN 'root_domain' THEN '根域名 ' || auth.domain
@@ -116,15 +130,15 @@ COALESCE((SELECT CASE auth.kind
      OR (auth.kind IN ('ip','cidr') AND auth.net >>= try_inet(hint->>'connect_address'))
   ORDER BY auth.id LIMIT 1),
 	 (SELECT CASE
-	    WHEN c.relation LIKE '%direct_dns_address%' AND c.ownership_evidence ? 'dns_a_record'
+	    WHEN c.relation LIKE '%direct_dns_address%' AND c.ownership_evidence @> ARRAY['dns_a_record']::text[]
 	      THEN '同根域名直连 A/AAAA 解析地址匹配根域名 ' || auth.domain
 	    ELSE 'CNAME 终点归属已确认并匹配根域名 ' || auth.domain
 	  END
 	  FROM task_redteam_authorization_scopes auth
 	  WHERE auth.task_id=c.task_id AND auth.kind='root_domain' AND (
-	    (c.relation LIKE '%direct_dns_address%' AND c.ownership_evidence ? 'dns_a_record')
-	    OR (c.relation LIKE '%cname_owned_address%' AND c.ownership_evidence ? 'dns_cname'
-	      AND (c.ownership_evidence ? 'icp_match' OR c.ownership_evidence ? 'certificate_subject_org_match'))
+	    (c.relation LIKE '%direct_dns_address%' AND c.ownership_evidence @> ARRAY['dns_a_record']::text[])
+	    OR (c.relation LIKE '%cname_owned_address%' AND c.ownership_evidence @> ARRAY['dns_cname']::text[]
+	      AND (c.ownership_evidence @> ARRAY['icp_match']::text[] OR c.ownership_evidence @> ARRAY['certificate_subject_org_match']::text[]))
 	  )
 	  ORDER BY auth.id LIMIT 1),
  '未匹配创建任务时确认的授权范围')
@@ -139,13 +153,18 @@ WHERE c.task_id=$1 ORDER BY c.domain LIMIT $2 OFFSET $3`, taskID, MaxTaskCybersp
 	items := make([]TaskCyberspaceCandidateView, 0, MaxTaskCyberspaceCandidatePage)
 	for rows.Next() {
 		var item TaskCyberspaceCandidateView
-		var evidence, review []byte
+		var evidence, review, wafEvidence []byte
 		var findingSummaries string
-		if err := rows.Scan(&item.ID, &item.Domain, &item.CollectedAt, &evidence, &review, &item.HandlingStatus, &item.HandlingReason, &item.TestState, &item.FindingCount, &findingSummaries, &item.AuthorizationMatched, &item.AuthorizationReason, &item.ResultReviewStatus, &item.ResultReviewReason, &item.ResultReviewedAt); err != nil {
+		if err := rows.Scan(&item.ID, &item.Domain, &item.CollectedAt, &evidence, &review, &wafEvidence, &item.HandlingStatus, &item.HandlingReason, &item.ExecutionMode, &item.TestState, &item.TestReason, &item.FindingCount, &findingSummaries, &item.AuthorizationMatched, &item.AuthorizationReason, &item.ResultReviewStatus, &item.ResultReviewReason, &item.ResultReviewedAt); err != nil {
 			return nil, false, err
 		}
 		if err := json.Unmarshal(evidence, &item.Evidence); err != nil {
 			return nil, false, fmt.Errorf("decode candidate evidence: %w", err)
+		}
+		if len(wafEvidence) > 0 && string(wafEvidence) != "{}" {
+			if err := json.Unmarshal(wafEvidence, &item.WAFEvidence); err != nil {
+				return nil, false, fmt.Errorf("decode candidate WAF evidence: %w", err)
+			}
 		}
 		if findingSummaries != "" {
 			if err := json.Unmarshal([]byte(findingSummaries), &item.FindingSummaries); err != nil {

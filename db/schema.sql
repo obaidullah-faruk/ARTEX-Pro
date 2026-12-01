@@ -701,10 +701,13 @@ CREATE TABLE IF NOT EXISTS task_cyberspace_candidates (
     ownership_evidence TEXT[] NOT NULL DEFAULT '{}',
     service_hints      JSONB NOT NULL DEFAULT '[]'::jsonb,
     related_addresses  JSONB NOT NULL DEFAULT '[]'::jsonb,
+    dns_evidence       JSONB NOT NULL DEFAULT '[]'::jsonb,
+    waf_evidence       JSONB NOT NULL DEFAULT '{}'::jsonb,
     priority           TEXT NOT NULL DEFAULT '' CHECK (priority IN ('', 'high', 'medium', 'low')),
     assessment         TEXT NOT NULL DEFAULT '',
     handling_status    TEXT NOT NULL DEFAULT 'pending' CHECK (handling_status IN ('pending','auto_accepted','approved','rejected')),
     handling_reason    TEXT NOT NULL DEFAULT '',
+    execution_mode     TEXT NOT NULL DEFAULT '' CHECK (execution_mode IN ('','full_asset','approved_services')),
     result_review_status TEXT NOT NULL DEFAULT '' CHECK (result_review_status IN ('','confirmed','follow_up')),
     result_review_reason TEXT NOT NULL DEFAULT '',
     result_reviewed_at TIMESTAMPTZ,
@@ -713,12 +716,17 @@ CREATE TABLE IF NOT EXISTS task_cyberspace_candidates (
     updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY(task_id, id),
     UNIQUE(task_id, domain),
-    CHECK (jsonb_typeof(service_hints)='array')
+    CHECK (jsonb_typeof(service_hints)='array'),
+    CHECK (jsonb_typeof(dns_evidence)='array'),
+    CHECK (jsonb_typeof(waf_evidence)='object')
 );
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS service_hints JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS related_addresses JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS dns_evidence JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS waf_evidence JSONB NOT NULL DEFAULT '{}'::jsonb;
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS handling_status TEXT NOT NULL DEFAULT 'pending';
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS handling_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS execution_mode TEXT NOT NULL DEFAULT '';
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS result_review_status TEXT NOT NULL DEFAULT '';
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS result_review_reason TEXT NOT NULL DEFAULT '';
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS result_reviewed_at TIMESTAMPTZ;
@@ -728,10 +736,34 @@ ALTER TABLE task_cyberspace_candidates ADD CONSTRAINT task_cyberspace_candidates
 ALTER TABLE task_cyberspace_candidates DROP CONSTRAINT IF EXISTS task_cyberspace_candidates_handling_status_check;
 ALTER TABLE task_cyberspace_candidates ADD CONSTRAINT task_cyberspace_candidates_handling_status_check
     CHECK (handling_status IN ('pending','auto_accepted','approved','rejected'));
+ALTER TABLE task_cyberspace_candidates DROP CONSTRAINT IF EXISTS task_cyberspace_candidates_execution_mode_check;
+ALTER TABLE task_cyberspace_candidates ADD CONSTRAINT task_cyberspace_candidates_execution_mode_check
+    CHECK (execution_mode IN ('','full_asset','approved_services'));
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS collected_at TIMESTAMPTZ;
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS last_review JSONB;
 CREATE INDEX IF NOT EXISTS idx_task_cyberspace_candidates_pending
     ON task_cyberspace_candidates(task_id, scheduled_at, domain);
+
+-- Passive discovery is a durable task operation: provider outages and rate limits
+-- must be visible and resumable instead of disappearing into a startup log line.
+CREATE TABLE IF NOT EXISTS task_cyberspace_discovery_runs (
+    id            BIGSERIAL PRIMARY KEY,
+    task_id       BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    target        TEXT NOT NULL,
+    providers     TEXT[] NOT NULL DEFAULT '{}',
+    state         TEXT NOT NULL CHECK (state IN ('running','completed','partial','failed')),
+    attempt       INTEGER NOT NULL DEFAULT 1 CHECK (attempt > 0),
+    warnings      JSONB NOT NULL DEFAULT '[]'::jsonb,
+    summary       JSONB NOT NULL DEFAULT '{}'::jsonb,
+    last_error    TEXT NOT NULL DEFAULT '',
+    started_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    completed_at  TIMESTAMPTZ,
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (jsonb_typeof(warnings)='array'),
+    CHECK (jsonb_typeof(summary)='object')
+);
+CREATE INDEX IF NOT EXISTS idx_task_cyberspace_discovery_runs_task
+    ON task_cyberspace_discovery_runs(task_id, started_at DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS task_cyberspace_reviews (
     task_id BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,

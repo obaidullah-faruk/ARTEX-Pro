@@ -89,7 +89,7 @@ test("new task requires red-team opt-in before selecting cyberspace providers", 
   await expect(dialog.getByText("红队专项", { exact: true })).toBeVisible();
   await expect(
     dialog.getByText(
-      "勾选后会按所选来源进行被动发现，可能消耗供应商查询额度与 LLM Token。结果先进入候选清单，由 Work Skill 评估；仅明确选择且通过归属及拦截规则复核的候选会进入测试。",
+      "勾选后会按所选来源进行被动发现，可能消耗供应商查询额度与 LLM Token。创建时确认一次授权范围；范围内归属明确的资产自动进入测试，归属存疑的高价值候选由人工复核。",
       { exact: true },
     ),
   ).toBeVisible();
@@ -108,6 +108,8 @@ test("new task requires red-team opt-in before selecting cyberspace providers", 
   await dialog.getByLabel("描述").fill("测试对象 example.invalid");
   await dialog.getByLabel("目标").fill("执行授权范围内的安全测试");
   await redTeam.check();
+  await dialog.getByLabel("授权范围").fill("example.invalid");
+  await dialog.getByRole("checkbox", { name: /我确认以上范围已获授权/ }).check();
   await expect(fofa).toBeEnabled();
   await fofa.check();
   await redTeam.uncheck();
@@ -161,6 +163,7 @@ test("task candidate evidence keeps the prior assessment visible after a change"
             {
               candidate_id: "synthetic-candidate-1",
               domain: "inventory.example.invalid",
+              handling_status: "approved",
               evidence: changed ? { ...previous, service_hints: [{ source: "fofa", title: changedTitle }] } : previous,
               last_review: { priority: "low", assessment: "保留已记录的归属线索。", evidence: previous },
               changed_fields: changed ? ["service_hints"] : [],
@@ -178,19 +181,88 @@ test("task candidate evidence keeps the prior assessment visible after a change"
   await page.goto("/function/tasks/detail?id=42&tab=assets");
   await page.getByRole("button", { name: "搜索候选", exact: true }).click();
   const drawer = page.getByRole("dialog", { name: "搜索候选" });
-  await expect(drawer.getByText("已评估", { exact: true })).toBeVisible();
+  await expect(drawer.getByText("已人工确认", { exact: true })).toBeVisible();
   const initialReads = reads;
   changed = true;
   await drawer.getByRole("button", { name: "刷新" }).click();
-  await expect(drawer.getByText("待复核", { exact: true })).toBeVisible();
+  await expect(drawer.getByText("证据有变化", { exact: true })).toBeVisible();
   await drawer.getByText("inventory.example.invalid", { exact: true }).click();
-  await expect(drawer.getByText("供应商观测时间 未知", { exact: true })).toBeVisible();
+  await expect(drawer.getByText("ARTEX 最近获取时间 未知", { exact: true })).toBeVisible();
   await expect(drawer.getByText(changedTitle, { exact: false })).toBeVisible();
   await expect(drawer.getByText("保留已记录的归属线索。", { exact: true })).toBeVisible();
   await drawer.getByText("上次评估保存时的证据", { exact: true }).click();
   await expect(drawer.getByText("上次供应商标题", { exact: false })).toBeVisible();
   expect(reads).toBeGreaterThan(initialReads);
   expect(writes).toEqual([]);
+});
+
+test("candidate drawer distinguishes a WAF-paused Work from a blocked new address", async ({ context, page, baseURL }) => {
+  if (!baseURL) throw new Error("Playwright baseURL is required");
+  const token = randomUUID();
+  await context.addCookies([{ name: authCookieName(new URL(baseURL).port), value: token, url: baseURL }]);
+  await context.addInitScript((value) => localStorage.setItem("artex_token", value), token);
+
+  await page.route("**/api/**", async (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === "/api/tasks/42") {
+      await route.fulfill({
+        json: {
+          id: "42", name: "红队专项回归", description: "目标 target.example.invalid", goal: "验证暂停与候选闭环",
+          status: "running", created_at: "2026-12-01T00:00:00Z",
+        },
+      });
+      return;
+    }
+    if (pathname === "/api/tasks/42/cyberspace-candidates") {
+      await route.fulfill({
+        json: {
+          items: [
+            {
+              candidate_id: "waf-paused", domain: "app.target.example.invalid", collected_at: "2026-12-01T00:00:00Z",
+              evidence: { sources: ["fofa"], ownership_evidence: ["same_root_domain"], service_hints: [] },
+              handling_status: "auto_accepted", execution_mode: "full_asset", authorization_matched: true,
+              authorization_reason: "根域名 target.example.invalid", test_state: "waf_paused", test_reason: "waf_confirmed_block",
+              finding_count: 2, finding_summaries: ["已保存的验证结果"],
+            },
+            {
+              candidate_id: "egress-pending", domain: "redirected.example.invalid", collected_at: "2026-12-01T00:01:00Z",
+              evidence: {
+                sources: ["task_egress"], ownership_evidence: ["task_egress_unverified"],
+                service_hints: [{ source: "task_egress", host: "redirected.example.invalid", protocol: "https", port: "443" }],
+              },
+              handling_status: "pending", handling_reason: "测试期间的请求被任务网络出口拦截，需人工复核目标归属。",
+              authorization_matched: false, authorization_reason: "未匹配创建任务时确认的授权范围", test_state: "not_scheduled",
+              finding_count: 0, finding_summaries: [],
+            },
+          ],
+          has_more: false,
+          limit: 50,
+        },
+      });
+      return;
+    }
+    await route.fulfill({ json: {} });
+  });
+
+  await page.goto("/function/tasks/detail?id=42&tab=assets");
+  await page.getByRole("button", { name: "搜索候选", exact: true }).click();
+  const drawer = page.getByRole("dialog", { name: "搜索候选" });
+
+  const waf = drawer.locator("li.rounded-lg").filter({ hasText: "app.target.example.invalid" });
+  await waf.getByText("app.target.example.invalid", { exact: true }).click();
+  await expect(waf).toContainText("因 WAF 拦截已暂停");
+  await expect(waf.getByText("状态说明：已确认 WAF 拦截", { exact: true })).toBeVisible();
+  await expect(waf.getByText("检测到明确 WAF 拦截，已暂停当前测试；可记录后续跟进，其他独立资产不受影响。", { exact: true })).toBeVisible();
+  await expect(waf.getByRole("button", { name: "确认结果", exact: true })).toHaveCount(0);
+  await expect(waf.getByRole("button", { name: "标记需跟进", exact: true })).toBeVisible();
+
+  const egress = drawer.locator("li.rounded-lg").filter({ hasText: "redirected.example.invalid" });
+  await egress.getByText("redirected.example.invalid", { exact: true }).click();
+  await expect(egress.getByText("待人工复核", { exact: true })).toBeVisible();
+  await expect(egress.getByText("网络出口发现，归属待核实", { exact: true })).toBeVisible();
+  await expect(egress).toContainText("尚未入队");
+  await expect(egress).toContainText("测试期间的请求被任务网络出口拦截，需人工复核目标归属。");
+  await expect(egress.getByText("测试结果复核", { exact: true })).toHaveCount(0);
 });
 
 test("registered asset lookup displays a provider fingerprint only after selecting it", async ({ context, page, baseURL }) => {
@@ -204,6 +276,9 @@ test("registered asset lookup displays a provider fingerprint only after selecti
   await page.route("**/api/**", async (route) => {
     const { pathname } = new URL(route.request().url());
     switch (pathname) {
+		case "/api/tasks/42/cyberspace-discovery-runs":
+		  await route.fulfill({ json: { items: [] } });
+		  break;
       case "/api/tasks/42":
         await route.fulfill({
           json: {

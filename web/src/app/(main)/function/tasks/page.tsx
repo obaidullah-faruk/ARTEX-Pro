@@ -3421,7 +3421,7 @@ function CreateTaskSheet({
             <FieldSet className="gap-3">
               <FieldLegend variant="label">红队专项</FieldLegend>
               <FieldDescription className="text-destructive">
-                勾选后会按所选来源进行被动发现，可能消耗供应商查询额度与 LLM Token。创建时确认一次授权范围；范围内归属明确的资产自动进入测试，归属存疑的高价值候选由任务成员复核。
+                勾选后会按所选来源进行被动发现，可能消耗供应商查询额度与 LLM Token。创建时确认一次授权范围；范围内归属明确的资产自动进入测试，归属存疑的高价值候选由人工复核。
               </FieldDescription>
               <label htmlFor="task-redteam-special" className="flex items-center gap-2 text-sm">
                 <Checkbox
@@ -3461,14 +3461,14 @@ function CreateTaskSheet({
                       onCheckedChange={(checked) => setCyberspaceAuthorizationConfirmed(checked === true)}
                     />
                     <span>
-                      我确认以上范围已获授权，允许 ARTEX-Pro 自动测试范围内归属明确的资产；归属证据不足的疑似资产需任务成员批准。
+                      我确认以上范围已获授权，允许 ARTEX-Pro 自动测试范围内归属明确的资产；归属证据不足的疑似资产需人工确认。
                     </span>
                   </label>
                 </div>
               )}
               <FieldDescription>
                 每个来源每次最多发现 100 条（VirusTotal 最多 40 条），本任务最多保存 500 个候选。FOFA 还提供 ICP、
-                证书组织及被动服务信息。范围内归属明确的资产会自动安排测试；其余有价值线索由任务成员逐项复核。
+                证书组织及被动服务信息。范围内归属明确的资产会自动安排测试；其余有价值线索由人工逐项复核。
               </FieldDescription>
               {cyberspaceProviders === null && (
                 <FieldDescription>

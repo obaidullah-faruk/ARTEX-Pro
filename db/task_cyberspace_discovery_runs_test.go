@@ -1,0 +1,88 @@
+package db
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+)
+
+func TestTaskCyberspaceDiscoveryRunAndEvidenceRoundTrip(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Errorf("close database: %v", err)
+		}
+	})
+	ctx := context.Background()
+	task, err := d.CreateTaskWithOptions("cyberspace run regression", "verify persisted discovery metadata", TaskCreateOptions{
+		CyberspaceAuthorizationConfirmed: true,
+		CyberspaceAuthorizationScopes:    []string{"target.example.invalid"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := d.DeleteTaskCascade(task.ID, true, false); err != nil {
+			t.Errorf("cleanup discovery run task: %v", err)
+		}
+	})
+
+	resolvedAt := time.Now().UTC().Truncate(time.Second)
+	candidate := TaskCyberspaceCandidate{
+		ID: uuid.NewString(), Domain: "app.target.example.invalid", Sources: []string{"fofa"}, Relation: "subdomain",
+		OwnershipEvidence: []string{"same_root_domain"}, HandlingStatus: "pending",
+		DNSEvidence: []TaskCyberspaceDNSEvidence{{
+			Domain: "app.target.example.invalid", Addresses: []string{"203.0.113.10"}, CNAMEChain: []string{"app.target.example.invalid", "edge.example.cdn"}, EdgeSignals: []string{"cname:cloudfront.net"}, ResolvedAt: resolvedAt,
+		}},
+	}
+	if err := d.SaveTaskCyberspaceCandidates(ctx, task.ID, []TaskCyberspaceCandidate{candidate}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SaveTaskCyberspaceCandidateWAFEvidence(ctx, task.ID, candidate.Domain, TaskCyberspaceWAFEvidence{
+		Source: "wafw00f", Detected: true, Fingerprints: []string{"Cloudflare"}, Detail: "identified", ObservedAt: resolvedAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := d.GetTaskCyberspaceCandidate(ctx, task.ID, candidate.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stored.DNSEvidence) != 1 || stored.DNSEvidence[0].CNAMEChain[1] != "edge.example.cdn" || stored.WAFEvidence == nil || stored.WAFEvidence.Source != "wafw00f" || !stored.WAFEvidence.Detected {
+		t.Fatalf("candidate evidence was not retained: %+v", stored)
+	}
+
+	run, err := d.StartTaskCyberspaceDiscoveryRun(ctx, task.ID, "target.example.invalid", []string{"fofa", "fofa", "shodan"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Attempt != 1 || len(run.Providers) != 2 {
+		t.Fatalf("start run = %+v", run)
+	}
+	if recovered, err := d.RecoverTaskCyberspaceDiscoveryRuns(ctx, task.ID); err != nil || recovered != 1 {
+		t.Fatalf("recover interrupted run = %d, %v", recovered, err)
+	}
+	if run, changed, err := d.RetryTaskCyberspaceDiscoveryRun(ctx, run.ID); err != nil || !changed || run.Attempt != 2 {
+		t.Fatalf("retry recovered run = %+v changed=%t err=%v", run, changed, err)
+	}
+	// Complete the second attempt; the same run can still receive one final retry.
+	run.Attempt = 2
+	if err := d.CompleteTaskCyberspaceDiscoveryRun(ctx, run.ID, "partial", []string{"timeout", "timeout", ""}, map[string]int{"saved": 1}, "timeout"); err != nil {
+		t.Fatal(err)
+	}
+	runs, err := d.TaskCyberspaceDiscoveryRuns(ctx, task.ID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs) != 1 || runs[0].State != "partial" || len(runs[0].Warnings) != 1 || runs[0].Warnings[0] != "timeout" {
+		t.Fatalf("completed runs = %+v", runs)
+	}
+	retried, changed, err := d.RetryTaskCyberspaceDiscoveryRun(ctx, run.ID)
+	if err != nil || !changed || retried.State != "running" || retried.Attempt != 3 {
+		t.Fatalf("retry run = %+v changed=%t err=%v", retried, changed, err)
+	}
+}

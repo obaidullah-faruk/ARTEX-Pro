@@ -94,14 +94,17 @@ type cyberspaceDiscoveryCandidate struct {
 	serviceHints          map[string]db.TaskCyberspaceServiceHint
 	serviceHintsTruncated bool
 	relatedIPs            map[string]struct{}
+	dnsEvidence           map[string]db.TaskCyberspaceDNSEvidence
 	boundDomains          map[string]struct{}
 	intercepted           bool
 	icp                   string
 }
 
 type cyberspaceDNSResolution struct {
-	addresses []string
-	cname     string
+	addresses  []string
+	cname      string
+	cnameChain []string
+	resolvedAt time.Time
 }
 
 type cyberspaceDiscoverySummary struct {
@@ -356,6 +359,7 @@ FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL`, taskID).
 	resolutionsByDomain := resolveCyberspaceDomains(ctx, dnsDomains)
 	domainsByAddress := make(map[string]map[string]struct{})
 	cnameDomainsByAddress := make(map[string]map[string]struct{})
+	edgeSignalsByAddress := make(map[string]map[string]struct{})
 	serviceAddresses := make([]string, 0)
 	seenServiceAddresses := make(map[string]struct{})
 	for _, domain := range dnsDomains {
@@ -380,7 +384,21 @@ FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL`, taskID).
 	}
 	for _, domain := range dnsDomains {
 		resolution := resolutionsByDomain[domain]
+		dnsEvidence := db.TaskCyberspaceDNSEvidence{
+			Domain: domain, Addresses: resolution.addresses, CNAMEChain: resolution.cnameChain, ResolvedAt: resolution.resolvedAt,
+		}
+		if candidate := candidates[domain]; candidate != nil {
+			addCyberspaceDNSEvidence(candidate, dnsEvidence)
+		}
 		if resolution.cname != "" {
+			for _, signal := range cnameEdgeSignals(resolution.cnameChain) {
+				for _, address := range resolution.addresses {
+					if edgeSignalsByAddress[address] == nil {
+						edgeSignalsByAddress[address] = make(map[string]struct{})
+					}
+					edgeSignalsByAddress[address][signal] = struct{}{}
+				}
+			}
 			if candidate := candidates[domain]; candidate != nil {
 				candidate.relations["cname_resolution"] = struct{}{}
 				candidate.evidence["dns_cname"] = struct{}{}
@@ -395,6 +413,7 @@ FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL`, taskID).
 				candidate.relations["cname_owned_address"] = struct{}{}
 				candidate.evidence["dns_cname"] = struct{}{}
 				candidate.boundDomains[domain] = struct{}{}
+				addCyberspaceDNSEvidence(candidate, dnsEvidence)
 			}
 			continue
 		}
@@ -404,6 +423,7 @@ FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL`, taskID).
 			candidate.relations["direct_dns_address"] = struct{}{}
 			candidate.evidence["dns_a_record"] = struct{}{}
 			candidate.boundDomains[domain] = struct{}{}
+			addCyberspaceDNSEvidence(candidate, dnsEvidence)
 			if domainCandidate := candidates[domain]; domainCandidate != nil {
 				domainCandidate.relatedIPs[address] = struct{}{}
 				domainCandidate.relations["direct_dns_address"] = struct{}{}
@@ -417,14 +437,30 @@ FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL`, taskID).
 	}
 	dnsServiceHints, serviceWarnings := c.fetchDNSAssociatedServices(ctx, taskID, providerIDs, serviceAddresses)
 	summary.Warnings = append(summary.Warnings, serviceWarnings...)
-	for address, hints := range dnsServiceHints {
+	for address := range domainsByAddress {
+		hints := dnsServiceHints[address]
 		cnameAddress := len(cnameDomainsByAddress[address]) > 0
 		cnameOwnedAddress := false
 		if candidate := ipCandidates[address]; candidate != nil {
 			cnameOwnedAddress = containsOwnershipEvidence(sortedEvidence(candidate.evidence))
 		}
-		edgeAddress := hasSharedEdgeServiceEvidence(hints)
+		if edgeSignalsByAddress[address] == nil {
+			edgeSignalsByAddress[address] = make(map[string]struct{})
+		}
+		for _, signal := range sharedEdgeServiceSignals(hints) {
+			edgeSignalsByAddress[address][signal] = struct{}{}
+		}
+		edgeSignals := sortedEvidence(edgeSignalsByAddress[address])
+		edgeAddress := len(edgeSignals) > 0
 		relatedOnlyAddress := edgeAddress || (cnameAddress && !cnameOwnedAddress)
+		if candidate := ipCandidates[address]; candidate != nil {
+			updateCandidateDNSEdgeSignals(candidate, address, edgeSignals)
+		}
+		for domain := range domainsByAddress[address] {
+			if candidate := candidates[domain]; candidate != nil {
+				updateCandidateDNSEdgeSignals(candidate, address, edgeSignals)
+			}
+		}
 		if relatedOnlyAddress {
 			delete(ipCandidates, address)
 			for domain := range domainsByAddress[address] {
@@ -433,6 +469,7 @@ FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL`, taskID).
 					switch {
 					case edgeAddress:
 						candidate.relations["cdn_waf_or_shared_edge"] = struct{}{}
+						candidate.evidence["shared_edge_detected"] = struct{}{}
 					case cnameAddress:
 						candidate.relations["cname_resolution"] = struct{}{}
 					}
@@ -545,11 +582,11 @@ FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL`, taskID).
 			handlingReason = "命中全局或任务拦截规则，不能安排测试"
 		} else if !containsCyberspaceEvidence(evidence, "same_root_domain") {
 			if containsCyberspaceEvidence(evidence, "dns_associated_service") {
-				handlingReason = "被动服务记录与目标 DNS 解析地址相关，但服务主机跨出目标根域，需成员核验具体服务、归属和授权覆盖"
+				handlingReason = "被动服务记录与目标 DNS 解析地址相关，但服务主机跨出目标根域，需人工核验具体服务、归属和授权覆盖"
 			} else if containsOwnershipEvidence(evidence) {
-				handlingReason = "虽有单位归属线索，但跨根域服务需成员复核具体服务和授权覆盖"
+				handlingReason = "虽有单位归属线索，但跨根域服务需人工复核具体服务和授权覆盖"
 			} else {
-				handlingReason = "当前没有足够的单位归属证据，需成员核实资产归属和测试价值"
+				handlingReason = "当前没有足够的单位归属证据，需人工核实资产归属和测试价值"
 			}
 		} else {
 			handlingReason = "范围内归属证据明确，自动加入测试"
@@ -557,7 +594,7 @@ FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL`, taskID).
 		accepted = append(accepted, db.TaskCyberspaceCandidate{
 			ID: uuid.NewString(), Domain: domain, ICP: candidate.icp, Sources: sources,
 			Relation: strings.Join(relations, ","), OwnershipEvidence: evidence,
-			ServiceHints: sortedServiceHints(candidate.serviceHints), RelatedAddresses: relatedIPs,
+			ServiceHints: sortedServiceHints(candidate.serviceHints), RelatedAddresses: relatedIPs, DNSEvidence: sortedDNSEvidence(candidate.dnsEvidence),
 			HandlingReason: handlingReason,
 		})
 	}
@@ -579,14 +616,14 @@ FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL`, taskID).
 			} else if !authorized {
 				handlingReason = authorizationReason
 			} else if !containsCyberspaceEvidence(evidence, "same_root_domain") {
-				handlingReason = "起始域名缺少同根域证据，需要成员复核"
+				handlingReason = "起始域名缺少同根域证据，需要人工复核"
 			} else if candidate.intercepted {
 				handlingReason = "命中全局或任务拦截规则，不能安排测试"
 			}
 			accepted = append(accepted, db.TaskCyberspaceCandidate{
 				ID: uuid.NewString(), Domain: boundary, Sources: sources,
 				Relation: strings.Join(relations, ","), OwnershipEvidence: evidence,
-				ServiceHints: sortedServiceHints(candidate.serviceHints), RelatedAddresses: relatedIPs,
+				ServiceHints: sortedServiceHints(candidate.serviceHints), RelatedAddresses: relatedIPs, DNSEvidence: sortedDNSEvidence(candidate.dnsEvidence),
 				HandlingReason: handlingReason,
 			})
 		}
@@ -633,14 +670,14 @@ FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL`, taskID).
 		} else if cnameOwned {
 			handlingReason = "CNAME 终点 IP 已由 ICP 或证书组织证据确认归属，自动作为 IP 资产加入测试"
 		} else if containsCyberspaceEvidence(evidence, "dns_associated_ip") && !containsOwnershipEvidence(evidence) {
-			handlingReason = "DNS 解析地址存在被动 Web 服务记录，但缺少目标单位控制权证据，需成员核验具体服务和授权覆盖"
+			handlingReason = "DNS 解析地址存在被动 Web 服务记录，但缺少目标单位控制权证据，需人工核验具体服务和授权覆盖"
 		} else {
 			handlingReason = "ICP 或证书组织证据确认归属，且 IP 命中授权范围，自动加入测试"
 		}
 		accepted = append(accepted, db.TaskCyberspaceCandidate{
 			ID: uuid.NewString(), Domain: ip, ICP: candidate.icp, Sources: sources,
 			Relation: strings.Join(relations, ","), OwnershipEvidence: evidence,
-			ServiceHints:   sortedServiceHints(candidate.serviceHints),
+			ServiceHints: sortedServiceHints(candidate.serviceHints), DNSEvidence: sortedDNSEvidence(candidate.dnsEvidence),
 			HandlingReason: handlingReason,
 		})
 	}
@@ -720,7 +757,7 @@ WHERE node.exploration_id=$1 AND node.kind='intent' AND node.payload->>'source'=
 			if !intentExists {
 				continue
 			}
-			if err := c.db.SetTaskCyberspaceCandidateDecision(ctx, taskID, candidateID, "auto_accepted", autoCandidateReasons[asset.Domain]); err != nil {
+			if err := c.db.SetTaskCyberspaceCandidateDecision(ctx, taskID, candidateID, "auto_accepted", db.TaskCyberspaceExecutionFullAsset, autoCandidateReasons[asset.Domain]); err != nil {
 				log.Printf("[cyberspace-discovery] task %s: 更新自动确认候选状态失败: %v", t.ID, err)
 			}
 		}
@@ -807,7 +844,7 @@ func (s *Server) discoverTaskIPAddress(ctx context.Context, task *Task, taskID i
 	candidate := db.TaskCyberspaceCandidate{
 		ID: uuid.NewString(), Domain: ip, Sources: sources, Relation: "passive_service",
 		OwnershipEvidence: []string{"authorized_target_ip"}, ServiceHints: sortedServiceHints(serviceHints),
-		HandlingReason: "起始 IP 在已确认授权范围内；被动记录的服务端口需成员逐项核验后批准",
+		HandlingReason: "起始 IP 在已确认授权范围内；被动记录的服务端口需人工逐项核验后确认",
 	}
 	if err := s.cyberspace.db.SaveTaskCyberspaceCandidates(ctx, taskID, []db.TaskCyberspaceCandidate{candidate}); err != nil {
 		log.Printf("[cyberspace-discovery] task %s: 保存 IP 服务候选失败: %v", task.ID, err)
@@ -1152,15 +1189,51 @@ func isCyberspaceWebService(port int, protocol string) bool {
 }
 
 func hasSharedEdgeServiceEvidence(hints []db.TaskCyberspaceServiceHint) bool {
+	return len(sharedEdgeServiceSignals(hints)) > 0
+}
+
+func sharedEdgeServiceSignals(hints []db.TaskCyberspaceServiceHint) []string {
+	signals := make(map[string]struct{})
 	for _, hint := range hints {
-		banner := strings.ToLower(hint.Title + " " + hint.Server + " " + hint.Organization)
-		for _, marker := range []string{"cloudflare", "cloudfront", "akamai", "fastly", "imperva", "incapsula", "sucuri", "stackpath", "cdn", "waf"} {
+		banner := strings.ToLower(hint.Title + " " + hint.Server + " " + hint.Organization + " " + hint.ASN)
+		for _, marker := range []string{"cloudflare", "cloudfront", "akamai", "fastly", "imperva", "incapsula", "sucuri", "stackpath", "azure front door", "aws waf", "aliyun waf", "safeline", "fortiweb"} {
 			if strings.Contains(banner, marker) {
-				return true
+				signals["被动服务标识 "+marker] = struct{}{}
 			}
 		}
 	}
-	return false
+	return sortedEvidence(signals)
+}
+
+func cnameEdgeSignals(chain []string) []string {
+	signals := make(map[string]struct{})
+	for _, item := range chain {
+		for suffix, provider := range map[string]string{
+			"cloudflare.net": "Cloudflare", "cloudfront.net": "CloudFront", "fastly.net": "Fastly",
+			"akamaiedge.net": "Akamai", "edgesuite.net": "Akamai", "edgekey.net": "Akamai",
+			"incapdns.net": "Imperva", "impervadns.net": "Imperva", "azurefd.net": "Azure Front Door",
+		} {
+			if item == suffix || strings.HasSuffix(item, "."+suffix) {
+				signals["CNAME 指向 "+provider] = struct{}{}
+			}
+		}
+	}
+	return sortedEvidence(signals)
+}
+
+func updateCandidateDNSEdgeSignals(candidate *cyberspaceDiscoveryCandidate, address string, signals []string) {
+	if candidate == nil || len(signals) == 0 {
+		return
+	}
+	for domain, evidence := range candidate.dnsEvidence {
+		for _, resolved := range evidence.Addresses {
+			if resolved == address {
+				evidence.EdgeSignals = signals
+				candidate.dnsEvidence[domain] = evidence
+				break
+			}
+		}
+	}
 }
 
 func ensureCyberspaceDiscoveryCandidate(candidates map[string]*cyberspaceDiscoveryCandidate, domain string) *cyberspaceDiscoveryCandidate {
@@ -1168,11 +1241,31 @@ func ensureCyberspaceDiscoveryCandidate(candidates map[string]*cyberspaceDiscove
 	if candidate == nil {
 		candidate = &cyberspaceDiscoveryCandidate{
 			sources: map[string]struct{}{}, relations: map[string]struct{}{}, evidence: map[string]struct{}{},
-			serviceHints: map[string]db.TaskCyberspaceServiceHint{}, relatedIPs: map[string]struct{}{}, boundDomains: map[string]struct{}{},
+			serviceHints: map[string]db.TaskCyberspaceServiceHint{}, relatedIPs: map[string]struct{}{},
+			dnsEvidence: map[string]db.TaskCyberspaceDNSEvidence{}, boundDomains: map[string]struct{}{},
 		}
 		candidates[domain] = candidate
 	}
 	return candidate
+}
+
+func addCyberspaceDNSEvidence(candidate *cyberspaceDiscoveryCandidate, evidence db.TaskCyberspaceDNSEvidence) {
+	if candidate == nil || evidence.Domain == "" {
+		return
+	}
+	if candidate.dnsEvidence == nil {
+		candidate.dnsEvidence = make(map[string]db.TaskCyberspaceDNSEvidence)
+	}
+	candidate.dnsEvidence[evidence.Domain] = evidence
+}
+
+func sortedDNSEvidence(values map[string]db.TaskCyberspaceDNSEvidence) []db.TaskCyberspaceDNSEvidence {
+	out := make([]db.TaskCyberspaceDNSEvidence, 0, len(values))
+	for _, evidence := range values {
+		out = append(out, evidence)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Domain < out[j].Domain })
+	return out
 }
 
 func sortedEvidence(values map[string]struct{}) []string {
@@ -1294,7 +1387,7 @@ func resolveCyberspaceDomains(ctx context.Context, domains []string) map[string]
 			defer group.Done()
 			for domain := range jobs {
 				queryCtx, queryCancel := context.WithTimeout(lookupCtx, 2*time.Second)
-				canonical, canonicalErr := net.DefaultResolver.LookupCNAME(queryCtx, domain)
+				chain := resolveCyberspaceCNAMEChain(queryCtx, domain)
 				addresses, err := net.DefaultResolver.LookupIPAddr(queryCtx, domain)
 				queryCancel()
 				resolved := map[string]struct{}{}
@@ -1305,11 +1398,13 @@ func resolveCyberspaceDomains(ctx context.Context, domains []string) map[string]
 						}
 					}
 				}
-				cname := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(canonical)), ".")
-				if canonicalErr != nil || cname == strings.TrimSuffix(strings.ToLower(domain), ".") {
-					cname = ""
+				cname := ""
+				if len(chain) > 0 {
+					cname = chain[len(chain)-1]
 				}
-				results <- result{domain: domain, resolution: cyberspaceDNSResolution{addresses: sortedEvidence(resolved), cname: cname}}
+				results <- result{domain: domain, resolution: cyberspaceDNSResolution{
+					addresses: sortedEvidence(resolved), cname: cname, cnameChain: chain, resolvedAt: time.Now().UTC(),
+				}}
 			}
 		}()
 	}
@@ -1332,6 +1427,29 @@ func resolveCyberspaceDomains(ctx context.Context, domains []string) map[string]
 		resolved[item.domain] = item.resolution
 	}
 	return resolved
+}
+
+func resolveCyberspaceCNAMEChain(ctx context.Context, domain string) []string {
+	current := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	if current == "" {
+		return nil
+	}
+	chain := make([]string, 0, 4)
+	seen := map[string]struct{}{current: {}}
+	for len(chain) < 6 {
+		canonical, err := net.DefaultResolver.LookupCNAME(ctx, current)
+		canonical = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(canonical)), ".")
+		if err != nil || canonical == "" || canonical == current {
+			break
+		}
+		if _, exists := seen[canonical]; exists {
+			break
+		}
+		chain = append(chain, canonical)
+		seen[canonical] = struct{}{}
+		current = canonical
+	}
+	return chain
 }
 
 func (s *Server) seedCyberspaceDiscoveryIntent(t *Task) {

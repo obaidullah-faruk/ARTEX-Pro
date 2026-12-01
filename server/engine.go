@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -102,6 +103,10 @@ type Engine struct {
 	paused   sync.Map // taskID -> bool, user-paused (planner + workers idle but loops alive)
 	deleting sync.Map // taskID -> bool, delete barrier (no new task-owned writes)
 	dropCnt  sync.Map // taskID -> *int64, running count of dropped (unpersistable) activity records
+	// safetyPauseMu serializes automatic safety pauses so concurrent Works cannot
+	// undo each other's pause after only one persistence attempt wins.
+	safetyPauseMu      sync.Mutex
+	safetyPauseHandler func(taskID string)
 
 	// deleteMu makes installing the delete barrier atomic with registering a new
 	// task operation. Once BeginDelete returns, every admitted writer is reflected
@@ -180,6 +185,71 @@ func (e *Engine) nextPlannerRound(taskID string) int {
 func (e *Engine) Pause(taskID string, cause error) {
 	e.paused.Store(taskID, true)
 	e.cancelExec(taskID, cause)
+}
+
+// SetSafetyPauseHandler installs the server-level cleanup that must happen after
+// an automatic pause has committed, such as releasing a concurrency slot.
+func (e *Engine) SetSafetyPauseHandler(handler func(taskID string)) {
+	e.safetyPauseMu.Lock()
+	defer e.safetyPauseMu.Unlock()
+	e.safetyPauseHandler = handler
+}
+
+var reWAFBlockSignal = regexp.MustCompile(`(?is)(?:\b(?:waf|web application firewall|cloudflare|akamai|imperva|incapsula|sucuri|mod_security|safeline|aliyun[ -]?waf|aws[ -]?waf|f5[ -]?(?:asm|advanced waf)|fortiweb)\b.{0,240}\b(?:block(?:ed)?|challenge|captcha|denied|forbidden|rate[ -]?limit)\b|\b(?:cf-mitigated|x-sucuri-block|attention required|security (?:check|challenge)|too many requests|rate[ -]?limit(?:ed| exceeded)?)\b)`)
+var reNetworkBashInput = regexp.MustCompile(`(?i)(?:\b(?:curl|wget|httpx|nuclei|ffuf|gobuster|feroxbuster|dirsearch|nikto|nmap|masscan|sqlmap|zap|burp|netcat|nc)\b|\b(?:requests|urllib|http\.client)\b)`)
+
+func taskWAFBlockSignal(name string, input, result []byte) bool {
+	tool := strings.ToLower(strings.TrimSpace(name))
+	if tool == "bash" {
+		if !reNetworkBashInput.Match(input) {
+			return false
+		}
+	} else if !strings.Contains(tool, "http") && !strings.Contains(tool, "browser") && !strings.Contains(tool, "web") {
+		return false
+	}
+	const maximumInspectionBytes = 64 << 10
+	if len(result) > maximumInspectionBytes {
+		result = result[:maximumInspectionBytes]
+	}
+	return reWAFBlockSignal.Match(result)
+}
+
+// pauseForWAF persists an automatic safety pause before returning control to the
+// agent loop. The Work context is cancelled first so sibling Works stop making
+// requests while the lifecycle write is in flight.
+func (e *Engine) pauseForWAF(t *Task, intentID int64, tool string) {
+	if e == nil || e.m == nil || t == nil {
+		return
+	}
+	e.safetyPauseMu.Lock()
+	defer e.safetyPauseMu.Unlock()
+	lifecycle := t.lifecycleSnapshot()
+	if e.IsDeleting(t.ID) || isTerminalStatus(lifecycle.Status) || lifecycle.Paused {
+		return
+	}
+	e.Pause(t.ID, agent.AbortWAFBlocked)
+	if err := e.m.ApplyTaskPause(t.ID); err != nil {
+		// A concurrent user pause is already durable and must never be undone.
+		if !t.lifecycleSnapshot().Paused {
+			e.Resume(t)
+		}
+		log.Printf("[waf-pause] task %s: 持久化自动暂停失败: %v", t.ID, err)
+		return
+	}
+	activity := db.Activity{
+		Worker:  "system",
+		Kind:    "text",
+		Tool:    tool,
+		IsError: true,
+		Summary: "检测到 WAF、挑战页或访问频率拦截信号，已暂停自动测试；请由操作员核对授权、测试窗口和测试节奏后手动恢复。系统不会自动规避拦截或重试。",
+	}
+	if intentID > 0 {
+		activity.NodeID = &intentID
+	}
+	e.emitActivity(t, activity)
+	if e.safetyPauseHandler != nil {
+		e.safetyPauseHandler(t.ID)
+	}
 }
 
 // BeginDelete installs an execution barrier before task data/files are removed.
@@ -586,6 +656,7 @@ func (e *Engine) drainSteer(intentID int64) (string, bool) {
 type steerHooks struct {
 	inner harness.HookRunner
 	drain func() (string, bool)
+	onWAF func(tool string)
 	// nudges 是本条意图已注入的空转续跑次数，上限 limit。指针:harness 持有的是
 	// steerHooks 的值拷贝，计数必须共享同一份。
 	nudges *atomic.Int64
@@ -631,9 +702,11 @@ func isThinkingOnlyTurn(messages []llm.Message) bool {
 }
 
 func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (bool, string, []byte) {
-	if msg, ok := h.drain(); ok {
-		return true, "【规划者实时纠偏】" + msg +
-			"\n（这是规划者对本意图的即时指令；本次工具调用未执行，请据此调整下一步。若与你当前打算冲突，以此为准。）", nil
+	if h.drain != nil {
+		if msg, ok := h.drain(); ok {
+			return true, "【规划者实时纠偏】" + msg +
+				"\n（这是规划者对本意图的即时指令；本次工具调用未执行，请据此调整下一步。若与你当前打算冲突，以此为准。）", nil
+		}
 	}
 	if h.inner != nil {
 		return h.inner.PreToolUse(ctx, name, input)
@@ -644,6 +717,9 @@ func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (
 func (h steerHooks) PostToolUse(ctx context.Context, name string, input, result []byte, isErr bool) {
 	if h.inner != nil {
 		h.inner.PostToolUse(ctx, name, input, result, isErr)
+	}
+	if h.onWAF != nil && taskWAFBlockSignal(name, input, result) {
+		h.onWAF(name)
 	}
 }
 
@@ -1082,6 +1158,15 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		label:  label,
 	}
 	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	if e.m != nil && e.m.assets != nil && wTaskID > 0 {
+		selected, selectErr := e.m.assets.HasTaskCyberspaceSearchSelection(workCtx, wTaskID)
+		authorized, authorizationErr := e.m.assets.HasTaskCyberspaceAuthorization(workCtx, wTaskID)
+		if selectErr != nil || authorizationErr != nil {
+			log.Printf("[waf-pause] task %s: 无法确认红队专项状态: selection=%v authorization=%v", t.ID, selectErr, authorizationErr)
+		} else if selected && authorized {
+			hooks.onWAF = func(tool string) { e.pauseForWAF(t, iid, tool) }
+		}
+	}
 	e.BeginLLMCall(t.ID)
 	var reason harness.TerminalReason
 	var wrote agent.WriteCounts
@@ -1285,7 +1370,7 @@ func taskExecutionPaused(cause error) bool {
 		return false
 	}
 	switch abort.Code {
-	case "paused_by_user", "paused_by_orchestrator", "paused_on_reload", "paused_race_guard",
+	case "paused_by_user", "paused_by_orchestrator", "waf_blocked", "paused_on_reload", "paused_race_guard",
 		"queued_for_admission", "llm_unavailable_queued", "task_deleted", "run_window_closed":
 		return true
 	default:

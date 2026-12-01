@@ -96,6 +96,7 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 		{`DELETE FROM task_cyberspace_candidates WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_asset_links WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_llm_profiles WHERE task_id=$1`, []any{taskID}},
+		{`DELETE FROM task_redteam_authorization_scopes WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_scope WHERE task_id=$1`, []any{taskID}},
 		{`DELETE FROM task_constraints WHERE exploration_id=$1`, []any{expID}},
 		{`DELETE FROM activity WHERE exploration_id=$1`, []any{expID}},
@@ -268,6 +269,9 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	} else {
 		warnings = append(warnings, warning...)
 	}
+	if err := insertArchiveRows(tx, "task_redteam_authorization_scopes", remappedTables["task_redteam_authorization_scopes"]); err != nil {
+		return nil, fmt.Errorf("restore task_redteam_authorization_scopes: %w", err)
+	}
 	if warning, err := restoreTaskLLMProfiles(tx, remappedTables["task_llm_profiles"]); err != nil {
 		return nil, err
 	} else {
@@ -394,12 +398,32 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 			return err
 		}
 	}
+	if table == "task_cyberspace_candidates" && len(raw) > 0 {
+		var rows []map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &rows); err != nil {
+			return err
+		}
+		for _, row := range rows {
+			if len(row["result_review_status"]) == 0 {
+				row["result_review_status"] = json.RawMessage(`""`)
+			}
+			if len(row["result_review_reason"]) == 0 {
+				row["result_review_reason"] = json.RawMessage(`""`)
+			}
+		}
+		var err error
+		raw, err = json.Marshal(rows)
+		if err != nil {
+			return err
+		}
+	}
 	allowed := map[string]bool{
 		"exploration_nodes": true, "exploration_edges": true, "exploration_anchors": true,
 		"task_constraints": true, "activity": true, "task_asset_links": true, "findings": true,
 		"finding_delivery_reports": true,
 		"task_cyberspace_evidence": true, "task_cyberspace_candidates": true, "task_cyberspace_reviews": true,
-		"llm_records": true, "llm_usage": true, "skill_usage": true, "tool_usage": true,
+		"task_redteam_authorization_scopes": true,
+		"llm_records":                       true, "llm_usage": true, "skill_usage": true, "tool_usage": true,
 		"side_question_sessions": true, "side_question_requests": true,
 	}
 	if !allowed[table] {

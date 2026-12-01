@@ -315,6 +315,9 @@ export const api = {
     sourceTaskIds?: string[];
     companyIds?: number[];
     cyberspaceProviderIDs?: string[];
+    cyberspaceSearchEnabled?: boolean;
+    cyberspaceAuthorizationConfirmed?: boolean;
+    cyberspaceAuthorizationScopes?: string[];
     timeoutSeconds?: number;
     seedFirstIntent?: boolean;
     planHeartbeatSeconds?: number;
@@ -331,6 +334,9 @@ export const api = {
       source_task_ids: input.sourceTaskIds ?? [],
       company_ids: input.companyIds ?? [],
       cyberspace_provider_ids: input.cyberspaceProviderIDs,
+      cyberspace_search_enabled: input.cyberspaceSearchEnabled ?? false,
+      cyberspace_authorization_confirmed: input.cyberspaceAuthorizationConfirmed ?? false,
+      cyberspace_authorization_scopes: input.cyberspaceAuthorizationScopes ?? [],
       timeout_seconds: input.timeoutSeconds ?? 0,
       seed_first_intent: input.seedFirstIntent ?? false,
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = 后端归一到默认 600(10min)
@@ -575,7 +581,13 @@ export const api = {
   detachTaskAsset: (taskId: string, assetId: number) => del<{ detached: number }>(`/tasks/${taskId}/assets/${assetId}`),
   taskCyberspacePreview: (taskId: string, assetId: number) =>
     get<CyberspaceAssetPreview>(`/tasks/${encodeURIComponent(taskId)}/assets/${assetId}/cyberspace-preview`),
-  observeTaskAsset: (taskId: string, assetId: number, providerId: string, certificateSHA1?: string, productMode?: CyberspaceProductFingerprintMode) =>
+  observeTaskAsset: (
+    taskId: string,
+    assetId: number,
+    providerId: string,
+    certificateSHA1?: string,
+    productMode?: CyberspaceProductFingerprintMode,
+  ) =>
     post<CyberspaceAssetObservation>(`/tasks/${encodeURIComponent(taskId)}/assets/${assetId}/cyberspace-observation`, {
       provider_id: providerId,
       certificate_sha1: certificateSHA1,
@@ -587,8 +599,27 @@ export const api = {
       `/tasks/${encodeURIComponent(taskId)}/cyberspace-evidence`,
     ),
   taskCyberspaceCandidates: (taskId: string, offset: number) =>
-    get<CyberspaceTaskCandidatePage>(
-      `/tasks/${encodeURIComponent(taskId)}/cyberspace-candidates?offset=${offset}`,
+    get<CyberspaceTaskCandidatePage>(`/tasks/${encodeURIComponent(taskId)}/cyberspace-candidates?offset=${offset}`),
+  decideTaskCyberspaceCandidate: (
+    taskId: string,
+    candidateId: string,
+    decision: "approve" | "reject",
+    reason: string,
+    serviceHintIndexes: number[] = [],
+  ) =>
+    post<{ candidate_id: string; handling_status: string; created_test_intents?: number }>(
+      `/tasks/${encodeURIComponent(taskId)}/cyberspace-candidates/${encodeURIComponent(candidateId)}/decision`,
+      { decision, reason, service_hint_indexes: serviceHintIndexes },
+    ),
+  reviewTaskCyberspaceCandidateResult: (
+    taskId: string,
+    candidateId: string,
+    decision: "confirmed" | "follow_up",
+    reason: string,
+  ) =>
+    post<{ candidate_id: string; result_review_status: "confirmed" | "follow_up"; result_review_reason: string }>(
+      `/tasks/${encodeURIComponent(taskId)}/cyberspace-candidates/${encodeURIComponent(candidateId)}/result-review`,
+      { decision, reason },
     ),
   saveTaskCyberspaceEvidence: (taskId: string, receipt: string) =>
     post<CyberspaceTaskEvidence>(`/tasks/${encodeURIComponent(taskId)}/cyberspace-evidence`, { receipt }),

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -160,13 +161,16 @@ func NewWorker(prov llm.Provider, model, workDir string, tx *transcript.Store, w
 // defaultToolsExcept returns actool.DefaultTools() minus the named tools (by
 // CoreTool.Name()). Used to trim SDK default tools an agent shouldn't have.
 func defaultToolsExcept(exclude ...string) []actool.CoreTool {
+	return toolsExcept(actool.DefaultTools(), exclude...)
+}
+
+func toolsExcept(tools []actool.CoreTool, exclude ...string) []actool.CoreTool {
 	drop := make(map[string]bool, len(exclude))
 	for _, n := range exclude {
 		drop[n] = true
 	}
-	all := actool.DefaultTools()
-	out := make([]actool.CoreTool, 0, len(all))
-	for _, t := range all {
+	out := make([]actool.CoreTool, 0, len(tools))
+	for _, t := range tools {
 		if !drop[t.Name()] {
 			out = append(out, t)
 		}
@@ -367,6 +371,19 @@ func (w *Worker) ExecuteWithMessage(ctx context.Context, name string, taskID int
 }
 
 func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFinding func(int64, string), requestID, message string) (harness.TerminalReason, WriteCounts, error) {
+	runProxyAddr := w.proxyAddr
+	scopedEgress, networkRestricted, err := taskScopedEgressForRun(ctx, w.proxyAddr, as, taskID, intent)
+	if err != nil {
+		return "", WriteCounts{}, err
+	}
+	if networkRestricted {
+		defer func() {
+			if err := scopedEgress.Close(); err != nil {
+				log.Printf("[task-egress] task %d intent %d: close scoped proxy: %v", taskID, intent.ID, err)
+			}
+		}()
+		runProxyAddr = scopedEgress.URL()
+	}
 	tsx := NewToolSet(ts, name)
 	tsx.SetFindingRecorder(w.findingRecorder)
 	tsx.SetTaskID(taskID)
@@ -385,7 +402,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// worker 刻意不给 MultiEdit/Glob/Grep：文件精改用 Edit、检索走 Bash(grep/find)，
 	// 收敛工具面、减少低价值调用。其余 SDK 默认工具(Read/Write/Edit/LS/Bash/Sleep)照常。
 	base = append(base, defaultToolsExcept("MultiEdit", "Glob", "Grep")...)
-	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
+	ctx = WithRunInfo(ctx, RunInfo{
+		TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID,
+		NetworkRestricted: networkRestricted, EgressProxy: runProxyAddr, EgressCACert: w.proxyCACert,
+	})
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
 
@@ -401,7 +421,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
 	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
-	sysBody := workerSystem(w.proxyAddr, w.proxyCACert, w.workDir, runDir)
+	sysBody := workerSystem(runProxyAddr, w.proxyCACert, w.workDir, runDir)
+	if networkRestricted {
+		sysBody += "\n\n【红队专项执行约束】使用完整测试工具链完成当前意图。只测试已确认资产：域名 Web 测试始终按域名 Host/SNI 发起；CDN、WAF 与共享入口 IP 仅作关联地址，禁止把它们作为独立 IP 扫描目标。不得绕过任务出口、拦截规则或 WAF 暂停状态。"
+	}
 	if w.wantConstraints() {
 		sysBody += constraintBlock(ts) // 操作约束(若有)注入系统提示,worker 执行时严格遵守
 	}
@@ -442,14 +465,13 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
-		// WebFetch 走记录代理，其 HTTP 与 curl 一样被留痕；载入代理 CA 让经 MITM
-		// 重签的 HTTPS 证书能【正常校验通过】（而非关掉校验）。proxy 空则直连。
-		EnableWebFetch: true,
-		WebFetchProxy:  w.proxyAddr,
+		// WebFetch 在代理失败时会直连回退，因此红队任务禁用，只保留任务代理校验的 HTTP 工具。
+		EnableWebFetch: !networkRestricted,
+		WebFetchProxy:  runProxyAddr,
 		WebFetchCACert: w.proxyCACert,
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
 		// WebSearchProxy 是独立的出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
-		EnableWebSearch:       w.webSearch.Enabled,
+		EnableWebSearch:       w.webSearch.Enabled && !networkRestricted,
 		WebSearchBackend:      w.webSearch.Backend,
 		BraveSearchAPIKey:     w.webSearch.BraveKey,
 		TavilySearchAPIKey:    w.webSearch.TavilyKey,
@@ -458,7 +480,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		DeepSeekSearchModel:   w.webSearch.DeepSeekModel,
 		WebSearchProxy:        w.webSearch.Proxy,
 		// Bash 子命令的 HTTP 默认走记录代理 + 信任其 CA（工具无需 -x/-k）。
-		BashEnv:    proxyEnv(w.proxyAddr, w.proxyCACert),
+		BashEnv:    proxyEnv(runProxyAddr, w.proxyCACert),
 		WorkingDir: runDir,
 		MaxTurns:   w.maxTurns, // 0 = unlimited (configurable in agent management)
 		// 墙钟预算,轮边界判,不打断半路;0 = 不限。有任务级 deadline 时夹逼到 min(自身预算,

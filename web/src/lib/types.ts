@@ -966,7 +966,10 @@ export interface CyberspaceAssetObservation {
 }
 
 export interface CyberspaceTaskEvidence
-  extends Omit<CyberspaceAssetObservation, "evidence_receipt" | "product_fingerprints" | "product_fingerprints_truncated"> {
+  extends Omit<
+    CyberspaceAssetObservation,
+    "evidence_receipt" | "product_fingerprints" | "product_fingerprints_truncated"
+  > {
   id: string;
   asset_id: number;
   asset: string;
@@ -979,7 +982,18 @@ export interface CyberspaceCandidateEvidence {
   sources: string[];
   relation?: string;
   ownership_evidence: string[];
-  service_hints?: { source: string; title?: string; server?: string; protocol?: string; port?: string }[];
+  service_hints?: {
+    source: string;
+    host?: string;
+    connect_address?: string;
+    title?: string;
+    server?: string;
+    organization?: string;
+    asn?: string;
+    protocol?: string;
+    port?: string;
+  }[];
+  related_addresses?: string[];
 }
 
 export interface CyberspaceTaskCandidate {
@@ -994,6 +1008,16 @@ export interface CyberspaceTaskCandidate {
     evidence: CyberspaceCandidateEvidence;
   };
   changed_fields?: ("sources" | "ownership" | "service_hints")[];
+  handling_status: "pending" | "auto_accepted" | "approved" | "rejected";
+  handling_reason?: string;
+  authorization_matched: boolean;
+  authorization_reason: string;
+  test_state: "not_scheduled" | "queued" | "running" | "completed" | "needs_review";
+  finding_count: number;
+  finding_summaries?: string[];
+  result_review_status?: "confirmed" | "follow_up";
+  result_review_reason?: string;
+  result_reviewed_at?: string;
 }
 
 export interface CyberspaceTaskCandidatePage {

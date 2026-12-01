@@ -38,13 +38,16 @@ func TestCyberspaceDiscoveryCapabilities(t *testing.T) {
 	if cyberspaceSubdomainDiscoverySupported("unknown") || cyberspaceSubdomainDiscoverySupported("hunter_how") {
 		t.Fatal("unsupported provider was marked as a subdomain discovery source")
 	}
-	if got := cyberspaceDiscoveryCapabilities("fofa"); !reflect.DeepEqual(got, []string{"子域名", "ICP备案主体", "证书持有者组织", "被动服务标题/协议/端口/服务端"}) {
+	if got := cyberspaceDiscoveryCapabilities("fofa"); !reflect.DeepEqual(got, []string{"子域名", "ICP备案主体", "证书持有者组织", "域名/IP 被动服务标题/协议/端口/服务端"}) {
 		t.Fatalf("FOFA capabilities = %v", got)
 	}
-	for _, providerID := range []string{"hunter_qax", "quake_360", "shodan", "zoomeye", "virustotal", "chaos", "securitytrails"} {
+	for _, providerID := range []string{"hunter_qax", "quake_360", "zoomeye", "virustotal", "chaos", "securitytrails"} {
 		if got := cyberspaceDiscoveryCapabilities(providerID); !reflect.DeepEqual(got, []string{"子域名"}) {
 			t.Errorf("provider %q capabilities = %v, want implemented subdomain lookup only", providerID, got)
 		}
+	}
+	if got := cyberspaceDiscoveryCapabilities("shodan"); !reflect.DeepEqual(got, []string{"子域名", "公网 IP 被动 Web 服务记录"}) {
+		t.Errorf("Shodan capabilities = %v, want implemented subdomain and IP service lookup", got)
 	}
 }
 

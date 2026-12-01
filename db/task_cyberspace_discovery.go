@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"fmt"
+	"net"
 	"strings"
 )
 
@@ -19,6 +20,15 @@ type DiscoveredTaskSubdomain struct {
 
 type DiscoveredTaskDomain struct {
 	Domain            string
+	ICP               string
+	Sources           []string
+	Relation          string
+	OwnershipEvidence []string
+}
+
+type DiscoveredTaskIP struct {
+	IP                string
+	BoundDomains      []string
 	ICP               string
 	Sources           []string
 	Relation          string
@@ -101,11 +111,9 @@ func (s *AssetStore) RegisterDiscoveredTaskDomains(taskID int64, boundary string
 			return nil, fmt.Errorf("invalid discovered domain: %w", err)
 		}
 		domain := rule.Domain
-		if domain == boundary {
-			continue
-		}
-		insideBoundary := strings.HasSuffix(domain, "."+boundary)
-		if insideBoundary && !containsDiscoveryEvidence(candidate.OwnershipEvidence, "same_root_domain") {
+		insideBoundary := domain == boundary || strings.HasSuffix(domain, "."+boundary)
+		if insideBoundary && !containsDiscoveryEvidence(candidate.OwnershipEvidence, "same_root_domain") &&
+			!(domain == boundary && containsDiscoveryEvidence(candidate.OwnershipEvidence, "human_confirmed_ownership")) {
 			return nil, fmt.Errorf("in-boundary domain lacks root-domain evidence")
 		}
 		if !insideBoundary && !containsDiscoveredOwnershipEvidence(candidate.OwnershipEvidence) {
@@ -117,6 +125,13 @@ func (s *AssetStore) RegisterDiscoveredTaskDomains(taskID int64, boundary string
 		seen[domain] = struct{}{}
 		if decision := EvaluateAssetGate(blockRules, taskAllow, []string{domain}, nil, nil); !decision.Allowed {
 			return nil, fmt.Errorf("discovered domain %q rejected by asset gate: %s", domain, decision.Reason)
+		}
+		authorized, err := taskCyberspaceAuthorizationMatchTx(tx, taskID, domain)
+		if err != nil {
+			return nil, fmt.Errorf("check task authorization for %q: %w", domain, err)
+		}
+		if !authorized {
+			return nil, fmt.Errorf("discovered domain %q is outside the confirmed task authorization scope", domain)
 		}
 
 		var assetID int64
@@ -139,6 +154,9 @@ SET task_ids = ARRAY(SELECT DISTINCT unnest(task_ids || ARRAY[$2::bigint]))
 			}
 		}
 		sourceSummary := "被动发现"
+		if containsDiscoveryEvidence(candidate.Sources, "task_egress") {
+			sourceSummary = "任务网络出口拦截候选，经成员复核后纳入"
+		}
 		if len(candidate.Sources) > 0 {
 			sourceSummary += ":" + strings.Join(candidate.Sources, ",")
 		}
@@ -163,6 +181,8 @@ SET task_ids = ARRAY(SELECT DISTINCT unnest(task_ids || ARRAY[$2::bigint]))
 			reason += "，与目标域名 ICP 主体匹配"
 		} else if containsDiscoveryEvidence(candidate.OwnershipEvidence, "certificate_subject_org_match") {
 			reason += "，证书持有者组织与目标域名匹配"
+		} else if containsDiscoveryEvidence(candidate.OwnershipEvidence, "human_confirmed_ownership") {
+			reason += "，任务成员已人工确认归属"
 		} else if insideBoundary {
 			reason += "，位于原始目标根域名边界内"
 		}
@@ -176,6 +196,104 @@ SET task_ids = ARRAY(SELECT DISTINCT unnest(task_ids || ARRAY[$2::bigint]))
 			return nil, err
 		}
 		registered = append(registered, RegisteredTaskDomain{Domain: domain, AssetID: assetID})
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return registered, nil
+}
+
+func (s *AssetStore) RegisterDiscoveredTaskIPs(taskID int64, candidates []DiscoveredTaskIP) ([]RegisteredTaskDomain, error) {
+	if taskID <= 0 || len(candidates) > MaxDiscoveredTaskDomains {
+		return nil, fmt.Errorf("invalid discovered IP batch")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if err := lockCompanyScopeMutation(tx); err != nil {
+		return nil, err
+	}
+	var taskExists bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL)`, taskID).Scan(&taskExists); err != nil {
+		return nil, err
+	}
+	if !taskExists {
+		return nil, ErrTaskAssetTaskNotFound
+	}
+	if _, err := tx.Exec(`LOCK TABLE asset_intercept_rules, task_intercept_rules IN SHARE MODE`); err != nil {
+		return nil, fmt.Errorf("lock asset interception rules: %w", err)
+	}
+	globalBlock, taskBlock, taskAllow, err := discoveredDomainGateRules(tx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	scoped := &AssetStore{db: s.db, company: s.company, tx: tx}
+	blockRules := append(append([]AssetInterceptRule(nil), globalBlock...), taskBlock...)
+	seen := make(map[string]struct{}, len(candidates))
+	registered := make([]RegisteredTaskDomain, 0, len(candidates))
+	for _, candidate := range candidates {
+		ip := net.ParseIP(strings.TrimSpace(candidate.IP))
+		if ip == nil {
+			return nil, fmt.Errorf("invalid discovered IP %q", candidate.IP)
+		}
+		value := ip.String()
+		if _, exists := seen[value]; exists {
+			continue
+		}
+		seen[value] = struct{}{}
+		directDNS := containsDiscoveryEvidence(candidate.OwnershipEvidence, "dns_a_record") && len(candidate.BoundDomains) > 0
+		cnameOwned := containsDiscoveryEvidence(candidate.OwnershipEvidence, "dns_cname") && len(candidate.BoundDomains) > 0 && containsDiscoveredOwnershipEvidence(candidate.OwnershipEvidence)
+		if !containsDiscoveredOwnershipEvidence(candidate.OwnershipEvidence) && !directDNS {
+			return nil, fmt.Errorf("discovered IP %q lacks organization ownership evidence", value)
+		}
+		authorized, err := taskCyberspaceAuthorizationMatchTx(tx, taskID, value)
+		if err != nil {
+			return nil, fmt.Errorf("check task authorization for IP %q: %w", value, err)
+		}
+		if !authorized && (directDNS || cnameOwned) {
+			authorized, err = taskCyberspaceDirectDNSAuthorizationMatchTx(tx, taskID, candidate.BoundDomains)
+			if err != nil {
+				return nil, fmt.Errorf("check direct DNS authorization for IP %q: %w", value, err)
+			}
+		}
+		if !authorized {
+			return nil, fmt.Errorf("discovered IP %q is outside the confirmed task authorization scope", value)
+		}
+		if decision := EvaluateAssetGate(blockRules, taskAllow, []string{value}, nil, nil); !decision.Allowed {
+			return nil, fmt.Errorf("discovered IP %q rejected by asset gate: %s", value, decision.Reason)
+		}
+		assetID, err := scoped.UpsertIP(UpsertIPReq{IP: value, BoundDomains: candidate.BoundDomains, TaskID: taskID})
+		if err != nil {
+			return nil, err
+		}
+		sourceSummary := "网络空间搜索确认归属的 IP"
+		if len(candidate.Sources) > 0 {
+			sourceSummary += ":" + strings.Join(candidate.Sources, ",")
+		}
+		if candidate.Relation != "" {
+			sourceSummary += "; relation=" + candidate.Relation
+		}
+		if err := scoped.SetTaskAssetSource(taskID, assetID, "cyberspace", sourceSummary, nil); err != nil {
+			return nil, err
+		}
+		reason := "由网络空间搜索发现"
+		if directDNS {
+			reason += "，同根域名直连 A/AAAA 解析"
+		} else if cnameOwned {
+			reason += "，CNAME 终点且 ICP 或证书组织确认归属"
+		} else if containsDiscoveryEvidence(candidate.OwnershipEvidence, "icp_match") {
+			reason += "，ICP备案主体与目标单位匹配"
+		} else {
+			reason += "，证书持有者组织与目标单位匹配"
+		}
+		if _, err := scoped.upsertTaskScopeResult(TaskScope{
+			TaskID: taskID, Kind: "ip", Net: ipToHostCIDR(value), Source: "cyberspace", Reason: reason,
+		}); err != nil {
+			return nil, err
+		}
+		registered = append(registered, RegisteredTaskDomain{Domain: value, AssetID: assetID})
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -237,5 +355,25 @@ func containsDiscoveryEvidence(evidence []string, want string) bool {
 
 func containsDiscoveredOwnershipEvidence(evidence []string) bool {
 	return containsDiscoveryEvidence(evidence, "icp_match") ||
-		containsDiscoveryEvidence(evidence, "certificate_subject_org_match")
+		containsDiscoveryEvidence(evidence, "certificate_subject_org_match") ||
+		containsDiscoveryEvidence(evidence, "human_confirmed_ownership")
+}
+
+func taskCyberspaceDirectDNSAuthorizationMatchTx(tx *sql.Tx, taskID int64, domains []string) (bool, error) {
+	for _, rawDomain := range domains {
+		domain := DomainKey(rawDomain)
+		if domain == "" {
+			continue
+		}
+		var matched bool
+		if err := tx.QueryRow(`SELECT EXISTS(
+SELECT 1 FROM task_redteam_authorization_scopes
+WHERE task_id=$1 AND kind='root_domain' AND ($2=domain OR $2 LIKE '%.' || domain))`, taskID, domain).Scan(&matched); err != nil {
+			return false, err
+		}
+		if matched {
+			return true, nil
+		}
+	}
+	return false, nil
 }

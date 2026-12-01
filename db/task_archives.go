@@ -588,6 +588,7 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 		{"task_cyberspace_candidates", `SELECT * FROM task_cyberspace_candidates WHERE task_id=$1 ORDER BY created_at,id`, []any{taskID}},
 		{"task_cyberspace_reviews", `SELECT * FROM task_cyberspace_reviews WHERE task_id=$1 ORDER BY created_at,id`, []any{taskID}},
 		{"task_llm_profiles", `SELECT * FROM task_llm_profiles WHERE task_id=$1 ORDER BY position`, []any{taskID}},
+		{"task_redteam_authorization_scopes", `SELECT * FROM task_redteam_authorization_scopes WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"task_scope", `SELECT * FROM task_scope WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"findings", `SELECT * FROM findings WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"finding_delivery_reports", `SELECT * FROM finding_delivery_reports WHERE task_id=$1 ORDER BY finding_id`, []any{taskID}},

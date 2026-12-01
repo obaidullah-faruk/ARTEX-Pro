@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
+
+	"github.com/google/uuid"
 )
 
 const (
@@ -20,17 +23,24 @@ type TaskCyberspaceCandidate struct {
 	Relation          string                      `json:"relation,omitempty"`
 	OwnershipEvidence []string                    `json:"ownership_evidence"`
 	ServiceHints      []TaskCyberspaceServiceHint `json:"service_hints,omitempty"`
+	RelatedAddresses  []string                    `json:"related_addresses,omitempty"`
 	Priority          string                      `json:"priority,omitempty"`
 	Assessment        string                      `json:"assessment,omitempty"`
+	HandlingStatus    string                      `json:"handling_status"`
+	HandlingReason    string                      `json:"handling_reason,omitempty"`
 	Scheduled         bool                        `json:"scheduled"`
 }
 
 type TaskCyberspaceServiceHint struct {
-	Source   string `json:"source"`
-	Title    string `json:"title,omitempty"`
-	Server   string `json:"server,omitempty"`
-	Protocol string `json:"protocol,omitempty"`
-	Port     string `json:"port,omitempty"`
+	Source         string `json:"source"`
+	Host           string `json:"host,omitempty"`
+	ConnectAddress string `json:"connect_address,omitempty"`
+	Title          string `json:"title,omitempty"`
+	Server         string `json:"server,omitempty"`
+	Organization   string `json:"organization,omitempty"`
+	ASN            string `json:"asn,omitempty"`
+	Protocol       string `json:"protocol,omitempty"`
+	Port           string `json:"port,omitempty"`
 }
 
 type TaskCyberspaceCandidateReview struct {
@@ -77,23 +87,65 @@ SELECT 1 FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL)`
 		if err != nil {
 			return fmt.Errorf("encode candidate service hints: %w", err)
 		}
+		relatedAddressesToSave := candidate.RelatedAddresses
+		if relatedAddressesToSave == nil {
+			relatedAddressesToSave = []string{}
+		}
+		relatedAddresses, err := json.Marshal(relatedAddressesToSave)
+		if err != nil {
+			return fmt.Errorf("encode candidate related addresses: %w", err)
+		}
+		handlingStatus := candidate.HandlingStatus
+		if handlingStatus == "" {
+			handlingStatus = "pending"
+		}
+		if handlingStatus != "pending" && handlingStatus != "auto_accepted" && handlingStatus != "approved" && handlingStatus != "rejected" {
+			return fmt.Errorf("invalid candidate handling status")
+		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO task_cyberspace_candidates AS c
-(id,task_id,domain,icp,sources,relation,ownership_evidence,service_hints,collected_at)
-VALUES($1::uuid,$2,$3,$4,$5,$6,$7,$8::jsonb,now())
+(id,task_id,domain,icp,sources,relation,ownership_evidence,service_hints,related_addresses,handling_status,handling_reason,collected_at)
+VALUES($1::uuid,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10,$11,now())
 ON CONFLICT(task_id,domain) DO UPDATE SET
   icp=COALESCE(NULLIF(EXCLUDED.icp,''),c.icp),
   sources=ARRAY(SELECT DISTINCT value FROM unnest(c.sources || EXCLUDED.sources) AS value ORDER BY value),
   relation=CASE WHEN EXCLUDED.relation='' THEN c.relation ELSE EXCLUDED.relation END,
   ownership_evidence=ARRAY(SELECT DISTINCT value FROM unnest(c.ownership_evidence || EXCLUDED.ownership_evidence) AS value ORDER BY value),
-  service_hints=CASE WHEN jsonb_array_length(EXCLUDED.service_hints)>0 THEN EXCLUDED.service_hints ELSE c.service_hints END,
+  service_hints=(SELECT COALESCE(jsonb_agg(DISTINCT value ORDER BY value),'[]'::jsonb)
+    FROM jsonb_array_elements(c.service_hints || EXCLUDED.service_hints) AS item(value)),
+  related_addresses=(SELECT COALESCE(jsonb_agg(DISTINCT value ORDER BY value),'[]'::jsonb)
+    FROM jsonb_array_elements(c.related_addresses || EXCLUDED.related_addresses) AS item(value)),
+  handling_status=CASE WHEN EXCLUDED.sources @> ARRAY['task_egress']::text[] THEN 'pending'
+    WHEN c.handling_status='pending' THEN EXCLUDED.handling_status ELSE c.handling_status END,
+  handling_reason=CASE WHEN EXCLUDED.sources @> ARRAY['task_egress']::text[] AND EXCLUDED.handling_reason<>'' THEN EXCLUDED.handling_reason
+    WHEN c.handling_status='pending' AND EXCLUDED.handling_reason<>'' THEN EXCLUDED.handling_reason ELSE c.handling_reason END,
+  scheduled_at=CASE WHEN EXCLUDED.sources @> ARRAY['task_egress']::text[] THEN NULL ELSE c.scheduled_at END,
+  result_review_status=CASE WHEN EXCLUDED.sources @> ARRAY['task_egress']::text[] THEN NULL ELSE c.result_review_status END,
+  result_review_reason=CASE WHEN EXCLUDED.sources @> ARRAY['task_egress']::text[] THEN '' ELSE c.result_review_reason END,
+  result_reviewed_at=CASE WHEN EXCLUDED.sources @> ARRAY['task_egress']::text[] THEN NULL ELSE c.result_reviewed_at END,
   collected_at=EXCLUDED.collected_at,
   last_review=`+candidateStoredReviewSQL+`,
-  priority='',assessment='',updated_at=now()`, candidate.ID, taskID, candidate.Domain, candidate.ICP, candidate.Sources, candidate.Relation, candidate.OwnershipEvidence, string(serviceHints))
+	priority='',assessment='',updated_at=now()`, candidate.ID, taskID, candidate.Domain, candidate.ICP, candidate.Sources, candidate.Relation, candidate.OwnershipEvidence, string(serviceHints), string(relatedAddresses), handlingStatus, candidate.HandlingReason)
 		if err != nil {
 			return fmt.Errorf("save cyberspace candidate %q: %w", candidate.Domain, err)
 		}
 	}
 	return tx.Commit()
+}
+
+func (s *AssetStore) SaveTaskCyberspaceEgressCandidate(ctx context.Context, taskID int64, host, scheme string, port int, reason string) error {
+	if s == nil || s.db == nil {
+		return fmt.Errorf("asset store is unavailable")
+	}
+	host = strings.TrimSpace(host)
+	scheme = strings.ToLower(strings.TrimSpace(scheme))
+	if taskID <= 0 || host == "" || port < 1 || port > 65535 || (scheme != "http" && scheme != "https") {
+		return fmt.Errorf("invalid blocked service candidate")
+	}
+	return s.db.SaveTaskCyberspaceCandidates(ctx, taskID, []TaskCyberspaceCandidate{{
+		ID: uuid.NewString(), Domain: host, Sources: []string{"task_egress"},
+		ServiceHints:   []TaskCyberspaceServiceHint{{Source: "task_egress", Host: host, Port: fmt.Sprint(port), Protocol: scheme}},
+		HandlingStatus: "pending", HandlingReason: reason,
+	}})
 }
 
 func (d *DB) ListTaskCyberspaceCandidates(ctx context.Context, taskID int64, limit, offset int) ([]TaskCyberspaceCandidate, int, error) {
@@ -107,15 +159,15 @@ func (d *DB) ListTaskCyberspaceCandidates(ctx context.Context, taskID int64, lim
 		offset = 0
 	}
 	var total int
-	if err := d.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_cyberspace_candidates WHERE task_id=$1 AND scheduled_at IS NULL`, taskID).Scan(&total); err != nil {
+	if err := d.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_cyberspace_candidates WHERE task_id=$1 AND scheduled_at IS NULL AND handling_status='pending'`, taskID).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	rows, err := d.QueryContext(ctx, `SELECT id::text,domain,icp,
 COALESCE(array_to_json(sources)::text,'[]'),relation,
-COALESCE(array_to_json(ownership_evidence)::text,'[]'),COALESCE(service_hints::text,'[]'),priority,assessment,
+COALESCE(array_to_json(ownership_evidence)::text,'[]'),COALESCE(service_hints::text,'[]'),COALESCE(related_addresses::text,'[]'),priority,assessment,handling_status,handling_reason,
 (scheduled_at IS NOT NULL)
 FROM task_cyberspace_candidates
-WHERE task_id=$1 AND scheduled_at IS NULL
+WHERE task_id=$1 AND scheduled_at IS NULL AND handling_status='pending'
 ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 WHEN 'low' THEN 2 ELSE 3 END,
   cardinality(sources) DESC,domain
 LIMIT $2 OFFSET $3`, taskID, limit, offset)
@@ -126,8 +178,8 @@ LIMIT $2 OFFSET $3`, taskID, limit, offset)
 	items := make([]TaskCyberspaceCandidate, 0)
 	for rows.Next() {
 		var item TaskCyberspaceCandidate
-		var sourcesJSON, evidenceJSON, serviceHintsJSON string
-		if err := rows.Scan(&item.ID, &item.Domain, &item.ICP, &sourcesJSON, &item.Relation, &evidenceJSON, &serviceHintsJSON, &item.Priority, &item.Assessment, &item.Scheduled); err != nil {
+		var sourcesJSON, evidenceJSON, serviceHintsJSON, relatedAddressesJSON string
+		if err := rows.Scan(&item.ID, &item.Domain, &item.ICP, &sourcesJSON, &item.Relation, &evidenceJSON, &serviceHintsJSON, &relatedAddressesJSON, &item.Priority, &item.Assessment, &item.HandlingStatus, &item.HandlingReason, &item.Scheduled); err != nil {
 			return nil, 0, err
 		}
 		if err := json.Unmarshal([]byte(sourcesJSON), &item.Sources); err != nil {
@@ -139,6 +191,9 @@ LIMIT $2 OFFSET $3`, taskID, limit, offset)
 		if err := json.Unmarshal([]byte(serviceHintsJSON), &item.ServiceHints); err != nil {
 			return nil, 0, fmt.Errorf("decode candidate service hints: %w", err)
 		}
+		if err := json.Unmarshal([]byte(relatedAddressesJSON), &item.RelatedAddresses); err != nil {
+			return nil, 0, fmt.Errorf("decode candidate related addresses: %w", err)
+		}
 		items = append(items, item)
 	}
 	return items, total, rows.Err()
@@ -146,15 +201,15 @@ LIMIT $2 OFFSET $3`, taskID, limit, offset)
 
 func (d *DB) GetTaskCyberspaceCandidate(ctx context.Context, taskID int64, candidateID string) (TaskCyberspaceCandidate, error) {
 	var item TaskCyberspaceCandidate
-	var sourcesJSON, evidenceJSON, serviceHintsJSON string
+	var sourcesJSON, evidenceJSON, serviceHintsJSON, relatedAddressesJSON string
 	err := d.QueryRowContext(ctx, `SELECT id::text,domain,icp,
 COALESCE(array_to_json(sources)::text,'[]'),relation,
-COALESCE(array_to_json(ownership_evidence)::text,'[]'),COALESCE(service_hints::text,'[]'),priority,assessment,
+COALESCE(array_to_json(ownership_evidence)::text,'[]'),COALESCE(service_hints::text,'[]'),COALESCE(related_addresses::text,'[]'),priority,assessment,handling_status,handling_reason,
 (scheduled_at IS NOT NULL)
 FROM task_cyberspace_candidates
-	WHERE task_id=$1 AND id=$2::uuid AND scheduled_at IS NULL`, taskID, candidateID).Scan(
+	WHERE task_id=$1 AND id=$2::uuid AND scheduled_at IS NULL AND handling_status='pending'`, taskID, candidateID).Scan(
 		&item.ID, &item.Domain, &item.ICP, &sourcesJSON, &item.Relation,
-		&evidenceJSON, &serviceHintsJSON, &item.Priority, &item.Assessment, &item.Scheduled,
+		&evidenceJSON, &serviceHintsJSON, &relatedAddressesJSON, &item.Priority, &item.Assessment, &item.HandlingStatus, &item.HandlingReason, &item.Scheduled,
 	)
 	if err != nil {
 		return TaskCyberspaceCandidate{}, err
@@ -168,7 +223,79 @@ FROM task_cyberspace_candidates
 	if err := json.Unmarshal([]byte(serviceHintsJSON), &item.ServiceHints); err != nil {
 		return TaskCyberspaceCandidate{}, fmt.Errorf("decode candidate service hints: %w", err)
 	}
+	if err := json.Unmarshal([]byte(relatedAddressesJSON), &item.RelatedAddresses); err != nil {
+		return TaskCyberspaceCandidate{}, fmt.Errorf("decode candidate related addresses: %w", err)
+	}
 	return item, nil
+}
+
+func (d *DB) SetTaskCyberspaceCandidateDecision(ctx context.Context, taskID int64, candidateID, status, reason string) error {
+	if taskID <= 0 || candidateID == "" || (status != "approved" && status != "rejected" && status != "auto_accepted") || len(reason) > 2000 {
+		return fmt.Errorf("invalid candidate decision")
+	}
+	result, err := d.ExecContext(ctx, `UPDATE task_cyberspace_candidates
+SET handling_status=$3,handling_reason=$4,
+    scheduled_at=CASE WHEN $3 IN ('approved','auto_accepted') THEN COALESCE(scheduled_at,now()) ELSE scheduled_at END,
+    updated_at=now()
+WHERE task_id=$1 AND id=$2::uuid AND scheduled_at IS NULL AND handling_status='pending'`, taskID, candidateID, status, reason)
+	if err != nil {
+		return err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed != 1 {
+		return fmt.Errorf("candidate is missing, belongs to another task, or was already handled")
+	}
+	return nil
+}
+
+func (d *DB) SetTaskCyberspaceCandidateResultReview(ctx context.Context, taskID int64, candidateID, status, reason string) error {
+	reason = strings.TrimSpace(reason)
+	if taskID <= 0 || candidateID == "" || (status != "confirmed" && status != "follow_up") || len([]rune(reason)) < 2 || len([]rune(reason)) > 500 {
+		return fmt.Errorf("invalid cyberspace result review")
+	}
+	result, err := d.ExecContext(ctx, `UPDATE task_cyberspace_candidates c
+SET result_review_status=$3,result_review_reason=$4,result_reviewed_at=now(),updated_at=now()
+WHERE c.task_id=$1 AND c.id=$2::uuid
+  AND EXISTS (
+    SELECT 1 FROM tasks t
+    JOIN exploration_nodes n ON n.exploration_id=t.exploration_id
+    JOIN exploration_anchors ea ON ea.node_id=n.id
+    JOIN assets a ON a.id=ea.asset_id
+    WHERE t.id=c.task_id AND n.kind='intent' AND n.payload->>'source'='cyberspace_search'
+      AND (a.domain=c.domain OR a.ip=c.domain OR n.payload->>'candidate_domain'=c.domain)
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM tasks t
+    JOIN exploration_nodes n ON n.exploration_id=t.exploration_id
+    JOIN exploration_anchors ea ON ea.node_id=n.id
+    JOIN assets a ON a.id=ea.asset_id
+    WHERE t.id=c.task_id AND n.kind='intent' AND n.payload->>'source'='cyberspace_search'
+      AND (a.domain=c.domain OR a.ip=c.domain OR n.payload->>'candidate_domain'=c.domain)
+      AND n.state NOT IN ('exhausted','blocked','stopped')
+  )
+  AND ($3 <> 'confirmed' OR NOT EXISTS (
+    SELECT 1 FROM tasks t
+    JOIN exploration_nodes n ON n.exploration_id=t.exploration_id
+    JOIN exploration_anchors ea ON ea.node_id=n.id
+    JOIN assets a ON a.id=ea.asset_id
+    WHERE t.id=c.task_id AND n.kind='intent' AND n.payload->>'source'='cyberspace_search'
+      AND (a.domain=c.domain OR a.ip=c.domain OR n.payload->>'candidate_domain'=c.domain)
+      AND n.state IN ('blocked','stopped')
+  ))`, taskID, candidateID, status, strings.TrimSpace(reason))
+	if err != nil {
+		return err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed != 1 {
+		return fmt.Errorf("candidate is unavailable or its test has not finished")
+	}
+	return nil
 }
 
 func (d *DB) UpdateTaskCyberspaceCandidateReviews(ctx context.Context, taskID int64, reviews []TaskCyberspaceCandidateReview) error {
@@ -214,7 +341,7 @@ func (d *DB) MarkTaskCyberspaceCandidatesScheduled(ctx context.Context, taskID i
 	for _, id := range candidateIDs {
 		result, err := tx.ExecContext(ctx, `UPDATE task_cyberspace_candidates
 SET scheduled_at=COALESCE(scheduled_at,now()),updated_at=now()
-WHERE task_id=$1 AND id=$2::uuid AND scheduled_at IS NULL`, taskID, id)
+WHERE task_id=$1 AND id=$2::uuid AND scheduled_at IS NULL AND handling_status='pending'`, taskID, id)
 		if err != nil {
 			return err
 		}

@@ -69,16 +69,18 @@ func (s *Server) cyberspaceAttackSurfaceCandidateListTool() actool.CoreTool {
 }
 
 type cyberspaceCandidateReviewInput struct {
-	CandidateID string `json:"candidate_id"`
-	Priority    string `json:"priority"`
-	Assessment  string `json:"assessment"`
-	Schedule    bool   `json:"schedule"`
+	CandidateID     string                         `json:"candidate_id"`
+	CandidateDomain string                         `json:"-"`
+	Priority        string                         `json:"priority"`
+	Assessment      string                         `json:"assessment"`
+	Schedule        bool                           `json:"schedule"`
+	Services        []db.TaskCyberspaceServiceHint `json:"services,omitempty"`
 }
 
 func (s *Server) cyberspaceAttackSurfaceReviewTool() actool.CoreTool {
 	return wrTool(
 		"review_cyberspace_attack_surface_candidates",
-		"保存当前任务候选的优先级评估，并仅把明确选择的高/中优先级候选加入测试范围；单次最多 20 个。只能传入候选列表返回的 candidate_id，不接受任意域名。必须先加载红队专项 Skill。",
+		"保存当前任务候选的优先级分析。该工具不能批准或安排测试；候选必须由任务成员在详情页人工复核后批准。只能传入候选列表返回的 candidate_id，不接受任意域名。必须先加载红队专项 Skill。",
 		objSchema(map[string]any{
 			"reviews": map[string]any{
 				"type": "array", "minItems": 1, "maxItems": db.MaxTaskCyberspaceReviewBatch,
@@ -86,7 +88,7 @@ func (s *Server) cyberspaceAttackSurfaceReviewTool() actool.CoreTool {
 					"candidate_id": strParam("候选列表中的 candidate_id"),
 					"priority":     map[string]any{"type": "string", "enum": []string{"high", "medium", "low"}, "description": "基于现有被动证据评估的测试优先级"},
 					"assessment":   strParam("简要说明证据、预期测试价值和不确定性，最多 500 字符"),
-					"schedule":     map[string]any{"type": "boolean", "description": "是否进入测试范围；仅 high/medium 可选 true，每批最多 20 项"},
+					"schedule":     map[string]any{"type": "boolean", "description": "保留兼容字段，必须为 false；测试审批由任务成员完成"},
 				}, "candidate_id", "priority", "assessment", "schedule"),
 			},
 		}, "reviews"),
@@ -122,6 +124,9 @@ SELECT 1 FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL
 				}
 				item.CandidateID = id.String()
 				item.Assessment = strings.TrimSpace(item.Assessment)
+				if item.Schedule {
+					return actool.Errorf("网络空间候选需要任务成员人工批准，Worker 不能安排测试"), nil
+				}
 				if len(item.Assessment) == 0 || len([]rune(item.Assessment)) > 500 ||
 					(item.Priority != "high" && item.Priority != "medium" && item.Priority != "low") ||
 					(item.Schedule && item.Priority == "low") {
@@ -245,22 +250,46 @@ func (s *Server) createCyberspaceCandidateIntents(ctx context.Context, task *Tas
 		if ctx.Err() != nil {
 			break
 		}
-		var intentExists bool
-		if err := s.cyberspace.db.QueryRowContext(ctx, `SELECT EXISTS(
-SELECT 1 FROM exploration_nodes node JOIN exploration_anchors anchor ON anchor.node_id=node.id
-WHERE node.exploration_id=$1 AND node.kind='intent' AND node.payload->>'source'='cyberspace_search'
-  AND anchor.asset_id=$2)`, task.Store.ID(), asset.AssetID).Scan(&intentExists); err != nil {
+		existingServices, intentExists, err := s.existingCyberspaceIntentServices(ctx, task.Store.ID(), asset.AssetID, asset.Domain)
+		if err != nil {
 			log.Printf("[cyberspace-discovery] task %s: 检查域名测试意图失败: %v", task.ID, err)
 			continue
 		}
-		if intentExists {
+		review := reviews[asset.Domain]
+		candidateDomain := strings.TrimSpace(review.CandidateDomain)
+		if candidateDomain == "" {
+			candidateDomain = asset.Domain
+		}
+		servicesToSchedule := make([]db.TaskCyberspaceServiceHint, 0, len(review.Services))
+		if len(review.Services) == 0 && intentExists {
+			for _, service := range []db.TaskCyberspaceServiceHint{
+				{Source: "task_member_approval", Host: asset.Domain, Port: "80", Protocol: "http"},
+				{Source: "task_member_approval", Host: asset.Domain, Port: "443", Protocol: "https"},
+			} {
+				if _, exists := existingServices[cyberspaceCandidateServiceKey(service, asset.Domain)]; !exists {
+					servicesToSchedule = append(servicesToSchedule, service)
+				}
+			}
+		} else {
+			for _, service := range review.Services {
+				key := cyberspaceCandidateServiceKey(service, asset.Domain)
+				if _, exists := existingServices[key]; exists {
+					continue
+				}
+				servicesToSchedule = append(servicesToSchedule, service)
+			}
+		}
+		if intentExists && len(servicesToSchedule) == 0 {
 			continue
 		}
-		review := reviews[asset.Domain]
-		intentSummary := fmt.Sprintf("对网络空间候选 %s 执行安全测试（优先级：%s）", asset.Domain, review.Priority)
+		if len(review.Services) > 0 || intentExists {
+			review.Services = servicesToSchedule
+		}
+		intentSummary := fmt.Sprintf("对网络空间候选资产 %s 执行安全测试（优先级：%s）", asset.Domain, review.Priority)
+		intentSummary += "；按任务授权范围执行完整测试，被动服务记录仅作优先级线索"
 		intentID, err := task.Store.AddIntent(map[string]any{
-			"summary": intentSummary, "asset_ids": []int64{asset.AssetID}, "source": "cyberspace_search",
-			"priority": review.Priority, "assessment": review.Assessment,
+			"summary": intentSummary, "asset_ids": []int64{asset.AssetID}, "source": "cyberspace_search", "scope_host": asset.Domain, "candidate_domain": candidateDomain,
+			"priority": review.Priority, "assessment": review.Assessment, "service_hints": review.Services,
 		}, 8, []int64{asset.AssetID}, "cyberspace")
 		if err != nil {
 			log.Printf("[cyberspace-discovery] task %s: 创建域名测试意图失败: %v", task.ID, err)
@@ -274,6 +303,93 @@ WHERE node.exploration_id=$1 AND node.kind='intent' AND node.payload->>'source'=
 		}
 	}
 	return created
+}
+
+func (s *Server) existingCyberspaceIntentServices(ctx context.Context, explorationID, assetID int64, scopeHost string) (map[string]struct{}, bool, error) {
+	rows, err := s.cyberspace.db.QueryContext(ctx, `SELECT node.payload
+FROM exploration_nodes node JOIN exploration_anchors anchor ON anchor.node_id=node.id
+WHERE node.exploration_id=$1 AND node.kind='intent' AND node.payload->>'source'='cyberspace_search'
+  AND anchor.asset_id=$2`, explorationID, assetID)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+
+	type intentPayload struct {
+		ScopeHost    string                         `json:"scope_host"`
+		ServiceHints []db.TaskCyberspaceServiceHint `json:"service_hints"`
+	}
+	existing := make(map[string]struct{})
+	intentExists := false
+	for rows.Next() {
+		var rawPayload []byte
+		if err := rows.Scan(&rawPayload); err != nil {
+			return nil, false, err
+		}
+		intentExists = true
+		var payload intentPayload
+		if err := json.Unmarshal(rawPayload, &payload); err != nil {
+			return nil, false, fmt.Errorf("decode existing cyberspace intent: %w", err)
+		}
+		host := payload.ScopeHost
+		if strings.TrimSpace(host) == "" {
+			host = scopeHost
+		}
+		if len(payload.ServiceHints) == 0 {
+			existing[cyberspaceCandidateServiceKey(db.TaskCyberspaceServiceHint{Host: host, Port: "80", Protocol: "http"}, scopeHost)] = struct{}{}
+			existing[cyberspaceCandidateServiceKey(db.TaskCyberspaceServiceHint{Host: host, Port: "443", Protocol: "https"}, scopeHost)] = struct{}{}
+			continue
+		}
+		for _, service := range payload.ServiceHints {
+			existing[cyberspaceCandidateServiceKey(service, host)] = struct{}{}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	return existing, intentExists, nil
+}
+
+func cyberspaceCandidateServiceKey(service db.TaskCyberspaceServiceHint, fallbackHost string) string {
+	host := strings.TrimSpace(service.Host)
+	if host == "" {
+		host = fallbackHost
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		host = ip.String()
+	} else {
+		host = db.DomainKey(host)
+	}
+	port, err := strconv.Atoi(strings.TrimSpace(service.Port))
+	if host == "" || err != nil || port < 1 || port > 65535 {
+		return ""
+	}
+	protocol := strings.ToLower(strings.TrimSpace(service.Protocol))
+	scheme := ""
+	if strings.Contains(protocol, "https") {
+		scheme = "https"
+	} else if strings.Contains(protocol, "http") {
+		scheme = "http"
+	} else {
+		switch port {
+		case 443, 8443, 9443:
+			scheme = "https"
+		case 80, 3000, 5000, 7001, 8000, 8008, 8080, 8081, 8888, 9000, 9090:
+			scheme = "http"
+		}
+	}
+	if scheme == "" {
+		return ""
+	}
+	connectAddress := ""
+	if strings.TrimSpace(service.ConnectAddress) != "" {
+		ip := net.ParseIP(strings.TrimSpace(service.ConnectAddress))
+		if ip == nil {
+			return ""
+		}
+		connectAddress = ip.String()
+	}
+	return fmt.Sprintf("%s:%d/%s@%s", host, port, scheme, connectAddress)
 }
 
 func cyberspaceEvidenceSet(items []string) map[string]struct{} {

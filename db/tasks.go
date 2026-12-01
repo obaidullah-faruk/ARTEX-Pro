@@ -158,6 +158,9 @@ type TaskCreateOptions struct {
 	CoverageEnabled *bool
 	// A nil provider list retains the behavior of tasks created before per-task selection.
 	CyberspaceProviderIDs []string
+	// CyberspaceAuthorizationConfirmed records the create-time acknowledgement.
+	CyberspaceAuthorizationConfirmed bool
+	CyberspaceAuthorizationScopes    []string
 	// InterceptRules 是任务级资产拦截规则,创建时随任务在同一事务内写入 task_intercept_rules。
 	InterceptRules []TaskInterceptRuleInput
 	RunWindow      *TaskRunWindow
@@ -262,6 +265,11 @@ INSERT INTO task_run_window_audit(task_id,revision,actor,next_window) VALUES ($1
 	if err := insertTaskCompanies(tx, t.ID, opts.CompanyIDs); err != nil {
 		return nil, err
 	}
+	if opts.CyberspaceAuthorizationConfirmed {
+		if err := insertTaskCyberspaceAuthorizationScopes(tx, d, t.ID, opts.CyberspaceAuthorizationScopes); err != nil {
+			return nil, err
+		}
+	}
 	if err := insertTaskLLMProfiles(tx, t.ID, opts.LLMProfileIDs); err != nil {
 		return nil, err
 	}
@@ -274,6 +282,54 @@ INSERT INTO task_run_window_audit(task_id,revision,actor,next_window) VALUES ($1
 		t.LLMFailoverState = "ready"
 	}
 	return t, tx.Commit()
+}
+
+const MaxTaskCyberspaceAuthorizationScopes = 100
+
+func insertTaskCyberspaceAuthorizationScopes(tx *sql.Tx, d *DB, taskID int64, inputs []string) error {
+	if len(inputs) == 0 || len(inputs) > MaxTaskCyberspaceAuthorizationScopes {
+		return fmt.Errorf("红队专项授权范围不能为空且最多 %d 条", MaxTaskCyberspaceAuthorizationScopes)
+	}
+	scoped := &AssetStore{db: d, tx: tx}
+	seen := make(map[string]struct{}, len(inputs))
+	for _, input := range inputs {
+		parsed, err := ParseAutoScopeLine(input)
+		if err != nil {
+			return fmt.Errorf("红队专项授权范围无效：%w", err)
+		}
+		scope := TaskScope{TaskID: taskID, Source: "manual", Reason: cyberspaceAuthorizationReason}
+		var authorizationKind, authorizationDomain, authorizationNet string
+		switch parsed.Kind {
+		case "domain":
+			scope.Kind, scope.Domain = "root_domain", parsed.Domain
+			authorizationKind, authorizationDomain = "root_domain", parsed.Domain
+		case "ip":
+			scope.Kind, scope.Net = "ip", parsed.Net
+			authorizationKind, authorizationNet = "ip", parsed.Net
+		case "cidr":
+			scope.Kind, scope.Net = "cidr", parsed.Net
+			authorizationKind, authorizationNet = "cidr", parsed.Net
+		default:
+			return fmt.Errorf("红队专项授权范围仅接受域名、IP 或 CIDR")
+		}
+		key := scope.Kind + ":" + scope.Domain + ":" + scope.Net
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		if _, err := tx.Exec(`INSERT INTO task_redteam_authorization_scopes(task_id,kind,domain,net)
+VALUES($1,$2,NULLIF($3,''),NULLIF($4,'')::cidr)
+ON CONFLICT DO NOTHING`, taskID, authorizationKind, authorizationDomain, authorizationNet); err != nil {
+			return fmt.Errorf("保存红队专项授权快照失败：%w", err)
+		}
+		if err := scoped.upsertTaskScope(scope); err != nil {
+			return fmt.Errorf("保存红队专项授权范围失败：%w", err)
+		}
+	}
+	if len(seen) == 0 {
+		return fmt.Errorf("红队专项授权范围不能为空")
+	}
+	return nil
 }
 
 func insertTaskCompanies(tx *sql.Tx, taskID int64, companyIDs []int64) error {

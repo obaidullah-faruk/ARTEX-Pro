@@ -700,8 +700,14 @@ CREATE TABLE IF NOT EXISTS task_cyberspace_candidates (
     relation           TEXT NOT NULL DEFAULT '',
     ownership_evidence TEXT[] NOT NULL DEFAULT '{}',
     service_hints      JSONB NOT NULL DEFAULT '[]'::jsonb,
+    related_addresses  JSONB NOT NULL DEFAULT '[]'::jsonb,
     priority           TEXT NOT NULL DEFAULT '' CHECK (priority IN ('', 'high', 'medium', 'low')),
     assessment         TEXT NOT NULL DEFAULT '',
+    handling_status    TEXT NOT NULL DEFAULT 'pending' CHECK (handling_status IN ('pending','auto_accepted','approved','rejected')),
+    handling_reason    TEXT NOT NULL DEFAULT '',
+    result_review_status TEXT NOT NULL DEFAULT '' CHECK (result_review_status IN ('','confirmed','follow_up')),
+    result_review_reason TEXT NOT NULL DEFAULT '',
+    result_reviewed_at TIMESTAMPTZ,
     scheduled_at       TIMESTAMPTZ,
     created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -710,6 +716,18 @@ CREATE TABLE IF NOT EXISTS task_cyberspace_candidates (
     CHECK (jsonb_typeof(service_hints)='array')
 );
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS service_hints JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS related_addresses JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS handling_status TEXT NOT NULL DEFAULT 'pending';
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS handling_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS result_review_status TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS result_review_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS result_reviewed_at TIMESTAMPTZ;
+ALTER TABLE task_cyberspace_candidates DROP CONSTRAINT IF EXISTS task_cyberspace_candidates_result_review_status_check;
+ALTER TABLE task_cyberspace_candidates ADD CONSTRAINT task_cyberspace_candidates_result_review_status_check
+    CHECK (result_review_status IN ('','confirmed','follow_up'));
+ALTER TABLE task_cyberspace_candidates DROP CONSTRAINT IF EXISTS task_cyberspace_candidates_handling_status_check;
+ALTER TABLE task_cyberspace_candidates ADD CONSTRAINT task_cyberspace_candidates_handling_status_check
+    CHECK (handling_status IN ('pending','auto_accepted','approved','rejected'));
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS collected_at TIMESTAMPTZ;
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS last_review JSONB;
 CREATE INDEX IF NOT EXISTS idx_task_cyberspace_candidates_pending
@@ -827,6 +845,26 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_task_scope_v2 ON task_scope(
 CREATE INDEX IF NOT EXISTS idx_ts_domain  ON task_scope(domain) WHERE kind IN ('root_domain','subdomain');
 CREATE INDEX IF NOT EXISTS idx_ts_net     ON task_scope USING GIST(net inet_ops) WHERE kind IN ('ip','cidr');
 CREATE INDEX IF NOT EXISTS idx_ts_company ON task_scope(company_id) WHERE kind = 'company';
+
+-- 红队专项的初始授权快照与 task_scope 分离：后者可由人工补充，不能反向扩大专项授权。
+CREATE TABLE IF NOT EXISTS task_redteam_authorization_scopes (
+    id          BIGSERIAL PRIMARY KEY,
+    task_id     BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    kind        TEXT NOT NULL CHECK (kind IN ('root_domain','ip','cidr')),
+    domain      TEXT,
+    net         CIDR,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (
+        (kind = 'root_domain' AND domain IS NOT NULL AND net IS NULL)
+        OR (kind IN ('ip','cidr') AND domain IS NULL AND net IS NOT NULL)
+    )
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_task_redteam_authorization_scope
+    ON task_redteam_authorization_scopes(task_id, kind, COALESCE(domain,''), COALESCE(net::text,''));
+CREATE INDEX IF NOT EXISTS idx_task_redteam_authorization_domain
+    ON task_redteam_authorization_scopes(task_id, domain) WHERE kind='root_domain';
+CREATE INDEX IF NOT EXISTS idx_task_redteam_authorization_net
+    ON task_redteam_authorization_scopes USING GIST(net inet_ops) WHERE kind IN ('ip','cidr');
 
 -- =====================================================================
 -- E. Agents / 提示词模板 / 变量目录

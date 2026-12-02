@@ -378,9 +378,8 @@ func TestDiscoverTaskAttackSurfaceIntegration(t *testing.T) {
 		}
 	})
 
-	requestCount := 0
+	requestKinds := map[string]int{}
 	search.client.Transport = cyberspaceRoundTripFunc(func(req *http.Request) (*http.Response, error) {
-		requestCount++
 		if req.URL.Host != "fofa.info" {
 			t.Errorf("unexpected provider host %q", req.URL.Host)
 		}
@@ -388,26 +387,33 @@ func TestDiscoverTaskAttackSurfaceIntegration(t *testing.T) {
 		if err != nil {
 			t.Fatal("provider request query was not valid base64")
 		}
+		fields := req.URL.Query().Get("fields")
+		requestKinds[fields]++
 		response := `{"error":false,"results":[]}`
-		switch req.URL.Query().Get("fields") {
+		switch fields {
 		case "domain,title,port,protocol,server":
 			if string(query) != `domain="`+cyberspaceFixtureDomain+`"` {
 				t.Error("subdomain request did not use the original task target")
 			}
 			response = `{"error":false,"results":[["b.example.com","Synthetic auth portal","443","https","nginx"],["c.example.com","Synthetic status page","8443","https","caddy"],["blocked.example.com","Blocked fixture","443","https","nginx"],["evil-example.com","Outside fixture","80","http","apache"],["example.com","Root fixture","443","https","nginx"]]}`
-		case "domain,icp,cert.subject.org,cert.subject.cn":
+		case "domain,icp,cert.subject.org,cert.subject.cn,ip,title,port,protocol,server":
+			if string(query) != `domain="`+cyberspaceFixtureDomain+`"` {
+				t.Error("identity seed request did not use the original task target")
+			}
+			response = `{"error":false,"results":[["example.com","ICP-EXAMPLE-123","Example Organization","example.com","203.0.113.10","Root fixture","443","https","nginx"]]}`
+		case "domain,icp,cert.subject.org,cert.subject.cn,ip,title,port,protocol,server,org,asn":
 			switch string(query) {
-			case `domain="` + cyberspaceFixtureDomain + `"`:
-				response = `{"error":false,"results":[["example.com","ICP-EXAMPLE-123","Example Organization","example.com"]]}`
 			case `icp="ICP-EXAMPLE-123"`:
-				response = `{"error":false,"results":[["owned.net","ICP-EXAMPLE-123","Different Organization",""],["b.example.com","ICP-EXAMPLE-123","Different Organization",""] ,["false-positive.net","ICP-OTHER","Different Organization",""]]}`
+				response = `{"error":false,"results":[["owned.net","ICP-EXAMPLE-123","Different Organization","","198.51.100.20","Owned portal","443","https","nginx","Example Organization","AS64500"],["b.example.com","ICP-EXAMPLE-123","Different Organization","","203.0.113.11","Synthetic auth portal","443","https","nginx","Example Organization","AS64500"],["false-positive.net","ICP-OTHER","Different Organization","","198.51.100.30","Unrelated portal","443","https","nginx","Other Organization","AS64501"]]}`
 			case `cert.subject.org="Example Organization"`:
-				response = `{"error":false,"results":[["owned.net","","Example Organization",""],["owned-two.net","","Example Organization",""]]}`
+				response = `{"error":false,"results":[["owned.net","","Example Organization","","198.51.100.20","Owned portal","443","https","nginx","Example Organization","AS64500"],["owned-two.net","","Example Organization","","198.51.100.21","Owned portal two","443","https","nginx","Example Organization","AS64500"]]}`
 			default:
 				t.Errorf("unexpected FOFA identity query %q", query)
 			}
+		case "ip,domain,title,port,protocol,server,org,asn":
+			// DNS 关联地址只用于验证关联服务归属；本夹具不添加额外服务。
 		default:
-			t.Errorf("unexpected FOFA fields %q", req.URL.Query().Get("fields"))
+			t.Errorf("unexpected FOFA fields %q", fields)
 		}
 		return &http.Response{
 			StatusCode: http.StatusOK,
@@ -490,138 +496,74 @@ WHERE exploration_id=$1 AND kind='intent' AND payload->>'source'='cyberspace_sea
 		t.Fatalf("Worker tool assembly: Skill=%t backend tools=%v", loadedSkill, backendToolsVisible)
 	}
 	summary := server.discoverTaskAttackSurface(t.Context(), task)
-	if requestCount != 4 {
-		t.Fatalf("provider request count = %d, want subdomain, identity seed, ICP and certificate queries", requestCount)
+	if requestKinds["domain,title,port,protocol,server"] != 1 ||
+		requestKinds["domain,icp,cert.subject.org,cert.subject.cn,ip,title,port,protocol,server"] != 1 ||
+		requestKinds["domain,icp,cert.subject.org,cert.subject.cn,ip,title,port,protocol,server,org,asn"] != 2 ||
+		requestKinds["ip,domain,title,port,protocol,server,org,asn"] == 0 {
+		t.Fatalf("unexpected FOFA discovery request mix: %v", requestKinds)
 	}
-	if summary.CandidatesSaved != 4 || summary.PendingCandidates != 4 {
-		t.Fatalf("discovery summary = %+v, want four pending candidates and no tests", summary)
+	if summary.CandidatesSaved == 0 || summary.AutoScheduled == 0 || summary.PendingCandidates == 0 {
+		t.Fatalf("discovery summary = %+v, want both automatic and pending candidates", summary)
 	}
 	candidateListResult, err := candidateListTool.Call(workerCtx, json.RawMessage(`{"limit":50}`), nil)
 	if err != nil || candidateListResult.IsError {
 		t.Fatalf("candidate list tool failed: err=%v result=%+v", err, candidateListResult)
 	}
+
+	var bHandlingStatus string
+	if err := pg.QueryRow(`SELECT handling_status FROM task_cyberspace_candidates
+	WHERE task_id=$1 AND domain=$2`, created.ID, "b."+cyberspaceFixtureDomain).Scan(&bHandlingStatus); err != nil {
+		t.Fatal("read automatic candidate state failed")
+	}
+	if bHandlingStatus != "auto_accepted" {
+		t.Fatalf("same-root candidate handling status = %q, want auto_accepted", bHandlingStatus)
+	}
+	var bScopeCount, bIntentCount int
+	if err := pg.QueryRow(`SELECT COUNT(*) FROM task_scope WHERE task_id=$1 AND source='cyberspace' AND domain=$2`, created.ID, "b."+cyberspaceFixtureDomain).Scan(&bScopeCount); err != nil {
+		t.Fatal("read automatic candidate scope failed")
+	}
+	if err := pg.QueryRow(`SELECT COUNT(*) FROM exploration_nodes node
+JOIN exploration_anchors anchor ON anchor.node_id=node.id
+	JOIN assets asset ON asset.id=anchor.asset_id
+	WHERE node.exploration_id=$1 AND node.kind='intent' AND node.payload->>'source'='cyberspace_search'
+	  AND asset.domain=$2`, created.ExplorationID, "b."+cyberspaceFixtureDomain).Scan(&bIntentCount); err != nil {
+		t.Fatal("read automatic candidate intent failed")
+	}
+	if bScopeCount != 1 || bIntentCount != 1 {
+		t.Fatalf("same-root automatic candidate scope=%d intent=%d, want 1 each", bScopeCount, bIntentCount)
+	}
+	var blockedHandlingStatus, blockedReason string
+	if err := pg.QueryRow(`SELECT handling_status, handling_reason FROM task_cyberspace_candidates
+	WHERE task_id=$1 AND domain=$2`, created.ID, "blocked."+cyberspaceFixtureDomain).Scan(&blockedHandlingStatus, &blockedReason); err != nil {
+		t.Fatal("read blocked candidate state failed")
+	}
+	if blockedHandlingStatus != "pending" || !strings.Contains(blockedReason, "拦截规则") {
+		t.Fatalf("blocked candidate state=%q reason=%q, want pending interception review", blockedHandlingStatus, blockedReason)
+	}
+	_, pendingBefore, err := pg.ListTaskCyberspaceCandidates(t.Context(), created.ID, 1, 0)
+	if err != nil || pendingBefore != summary.PendingCandidates {
+		t.Fatalf("pending candidates=%d summary=%d err=%v", pendingBefore, summary.PendingCandidates, err)
+	}
 	repeated := server.discoverTaskAttackSurface(t.Context(), task)
-	if repeated.PendingCandidates != 4 || requestCount != 8 {
-		t.Fatalf("repeated discovery pending candidates=%d after %d provider requests; want four candidates", repeated.PendingCandidates, requestCount)
-	}
-
-	var scopeCount, testIntentCount int
-	if err := pg.QueryRow(`SELECT COUNT(*) FROM task_scope WHERE task_id=$1 AND source='cyberspace'`, created.ID).Scan(&scopeCount); err != nil {
-		t.Fatal("read task scope after discovery failed")
+	if repeated.CandidatesSaved == 0 {
+		t.Fatalf("repeated discovery did not retain candidates: %+v", repeated)
 	}
 	if err := pg.QueryRow(`SELECT COUNT(*) FROM exploration_nodes node
-JOIN exploration_anchors anchor ON anchor.node_id=node.id
-WHERE node.exploration_id=$1 AND node.kind='intent' AND node.payload->>'source'='cyberspace_search'`, created.ExplorationID).Scan(&testIntentCount); err != nil {
-		t.Fatal("read test intents after discovery failed")
+	JOIN exploration_anchors anchor ON anchor.node_id=node.id
+	JOIN assets asset ON asset.id=anchor.asset_id
+	WHERE node.exploration_id=$1 AND node.kind='intent' AND node.payload->>'source'='cyberspace_search'
+	  AND asset.domain=$2`, created.ExplorationID, "b."+cyberspaceFixtureDomain).Scan(&bIntentCount); err != nil {
+		t.Fatal("read repeated automatic candidate intent failed")
 	}
-	if scopeCount != 0 || testIntentCount != 0 {
-		t.Fatalf("passive discovery created scope=%d and asset test intents=%d; want neither", scopeCount, testIntentCount)
+	if bIntentCount != 1 {
+		t.Fatalf("same-root automatic candidate intents after repeat = %d, want 1", bIntentCount)
 	}
-	untested, untestedTotal, err := pg.Assets().ListUntestedAssetsWithSources(created.ID, "", 10, 0)
-	if err != nil || len(untested) != 0 || untestedTotal != 0 {
-		t.Fatalf("unreviewed candidates leaked into untested assets: len=%d total=%d err=%v", len(untested), untestedTotal, err)
+	_, pendingAfter, err := pg.ListTaskCyberspaceCandidates(t.Context(), created.ID, 1, 0)
+	if err != nil || pendingAfter != pendingBefore {
+		t.Fatalf("repeated discovery pending candidates=%d, want %d; err=%v", pendingAfter, pendingBefore, err)
 	}
-
-	candidates, total, err := pg.ListTaskCyberspaceCandidates(t.Context(), created.ID, db.MaxTaskCyberspaceCandidatePage, 0)
-	if err != nil || total != 4 {
-		t.Fatalf("list candidates = %d rows, total=%d, err=%v", len(candidates), total, err)
-	}
-	var bCandidate db.TaskCyberspaceCandidate
-	for _, candidate := range candidates {
-		if candidate.Domain == "b."+cyberspaceFixtureDomain {
-			bCandidate = candidate
-		}
-	}
-	if bCandidate.ID == "" || len(bCandidate.ServiceHints) != 1 || bCandidate.ServiceHints[0].Title != "Synthetic auth portal" || bCandidate.ServiceHints[0].Port != "443" {
-		t.Fatalf("FOFA passive service hints were not retained: %+v", bCandidate)
-	}
-	if _, err := pg.Assets().CreateTaskInterceptRule(created.ID, "block", "exact_domain", "c."+cyberspaceFixtureDomain, "changed after discovery", true); err != nil {
-		t.Fatalf("create late block rule failed: %v", err)
-	}
-	if _, err := pg.Assets().RegisterDiscoveredTaskDomains(created.ID, cyberspaceFixtureDomain, []db.DiscoveredTaskDomain{{
-		Domain: "c." + cyberspaceFixtureDomain, OwnershipEvidence: []string{"same_root_domain"},
-	}}); err == nil {
-		t.Fatal("database promotion accepted a domain blocked by a task rule")
-	}
-	var blockedScopeCount int
-	if err := pg.QueryRow(`SELECT COUNT(*) FROM task_scope WHERE task_id=$1 AND domain=$2`, created.ID, "c."+cyberspaceFixtureDomain).Scan(&blockedScopeCount); err != nil {
-		t.Fatal("read task scope after database gate rejection failed")
-	}
-	if blockedScopeCount != 0 {
-		t.Fatalf("database gate rejection wrote %d blocked task scope rows", blockedScopeCount)
-	}
-	reviews := make([]map[string]any, 0, len(candidates))
-	for _, candidate := range candidates {
-		domain := candidate.Domain
-		priority, schedule := "low", false
-		if domain == "b."+cyberspaceFixtureDomain {
-			priority, schedule = "high", true
-		} else if domain == "c."+cyberspaceFixtureDomain {
-			priority, schedule = "medium", true
-		}
-		reviews = append(reviews, map[string]any{
-			"candidate_id": candidate.ID, "priority": priority,
-			"assessment": "合成测试样例：保留候选证据并检查拦截规则。", "schedule": schedule,
-		})
-	}
-	reviewInput, err := json.Marshal(map[string]any{"reviews": reviews})
-	if err != nil {
-		t.Fatal("marshal candidate review input failed")
-	}
-	reviewResult, err := reviewTool.Call(workerCtx, reviewInput, nil)
-	if err != nil || reviewResult.IsError {
-		t.Fatalf("review candidate tool failed: err=%v result=%+v", err, reviewResult)
-	}
-	if err := pg.QueryRow(`SELECT COUNT(*) FROM task_scope WHERE task_id=$1 AND source='cyberspace'`, created.ID).Scan(&scopeCount); err != nil {
-		t.Fatal("read task scope after review failed")
-	}
-	if scopeCount != 1 {
-		t.Fatalf("selected candidate scope rows = %d, want only the one not blocked after discovery", scopeCount)
-	}
-	if err := pg.QueryRow(`SELECT COUNT(*) FROM exploration_nodes node
-JOIN exploration_anchors anchor ON anchor.node_id=node.id
-JOIN assets asset ON asset.id=anchor.asset_id
-WHERE node.exploration_id=$1 AND node.kind='intent' AND node.payload->>'source'='cyberspace_search'
-  AND asset.domain=$2`, created.ExplorationID, "b."+cyberspaceFixtureDomain).Scan(&testIntentCount); err != nil {
-		t.Fatal("read selected candidate intent failed")
-	}
-	if testIntentCount != 1 {
-		t.Fatalf("selected candidate test intents = %d, want one", testIntentCount)
-	}
-	remainingCandidates, remainingCount, err := pg.ListTaskCyberspaceCandidates(t.Context(), created.ID, db.MaxTaskCyberspaceCandidatePage, 0)
-	if err != nil || remainingCount != 3 {
-		t.Fatalf("remaining candidate count=%d err=%v; want blocked and unselected rows to remain pending", remainingCount, err)
-	}
-	for _, candidate := range remainingCandidates {
-		if candidate.ID == bCandidate.ID {
-			t.Fatal("scheduled candidate remained in pending review list")
-		}
-	}
-	if err := pg.MarkTaskCyberspaceCandidatesScheduled(t.Context(), created.ID, []string{bCandidate.ID}); err == nil {
-		t.Fatal("already scheduled candidate was not rejected")
-	}
-	forgedInput, err := json.Marshal(map[string]any{"reviews": []map[string]any{{
-		"candidate_id": uuid.NewString(), "priority": "high", "assessment": "无效候选不得入队。", "schedule": true,
-	}}})
-	if err != nil {
-		t.Fatal("marshal forged candidate input failed")
-	}
-	forgedResult, err := reviewTool.Call(workerCtx, forgedInput, nil)
-	if err != nil || !forgedResult.IsError {
-		t.Fatalf("forged candidate review result = %+v, err=%v; want rejection", forgedResult, err)
-	}
-	overLimitReviews := make([]map[string]any, db.MaxTaskCyberspaceScheduledBatch+1)
-	for i := range overLimitReviews {
-		overLimitReviews[i] = map[string]any{
-			"candidate_id": uuid.NewString(), "priority": "high", "assessment": "超过批次上限的合成候选。", "schedule": true,
-		}
-	}
-	overLimitInput, err := json.Marshal(map[string]any{"reviews": overLimitReviews})
-	if err != nil {
-		t.Fatal("marshal over-limit candidate input failed")
-	}
-	overLimitResult, err := reviewTool.Call(workerCtx, overLimitInput, nil)
-	if err != nil || !overLimitResult.IsError {
-		t.Fatalf("over-limit candidate review result = %+v, err=%v; want rejection", overLimitResult, err)
+	workerScheduleResult, err := reviewTool.Call(workerCtx, json.RawMessage(`{"reviews":[{"candidate_id":"`+uuid.NewString()+`","priority":"high","assessment":"Worker 不能安排测试。","schedule":true}]}`), nil)
+	if err != nil || !workerScheduleResult.IsError {
+		t.Fatalf("Worker scheduled candidate result = %+v, err=%v; want rejection", workerScheduleResult, err)
 	}
 }

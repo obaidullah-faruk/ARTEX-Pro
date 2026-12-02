@@ -1,6 +1,7 @@
 package db
 
 import (
+	"encoding/json"
 	"net/url"
 	"sort"
 	"strconv"
@@ -93,10 +94,16 @@ target AS (
 func (s *AssetStore) ListTaskScopeWithSources(taskID int64) ([]TaskScope, error) {
 	rows, err := s.db.Query(`WITH `+directTaskContextCTE+`
 SELECT ts.id, ts.task_id, ts.kind, COALESCE(ts.company_id,0), COALESCE(c.name,''), COALESCE(ts.domain,''),
-       COALESCE(ts.net::text,''), COALESCE(ts.value,''), ts.source, COALESCE(ts.reason,'')
+       COALESCE(ts.net::text,''), COALESCE(ts.value,''), ts.source,
+       COALESCE(array_to_json(candidate.sources)::text, '[]'), COALESCE(ts.reason,'')
 FROM task_scope ts
 JOIN context_tasks ctx ON ctx.task_id=ts.task_id
 LEFT JOIN companies c ON c.id=ts.company_id
+LEFT JOIN task_cyberspace_candidates candidate ON candidate.task_id=ts.task_id
+  AND candidate.domain=CASE
+    WHEN ts.kind IN ('root_domain','subdomain') THEN ts.domain
+    WHEN ts.kind='ip' THEN host(ts.net)
+  END
 ORDER BY CASE WHEN ts.task_id=$1 THEN 0 ELSE 1 END, ts.id`, taskID)
 	if err != nil {
 		return nil, err
@@ -106,7 +113,11 @@ ORDER BY CASE WHEN ts.task_id=$1 THEN 0 ELSE 1 END, ts.id`, taskID)
 	for rows.Next() {
 		var scope TaskScope
 		var companyID int64
-		if err := rows.Scan(&scope.ID, &scope.TaskID, &scope.Kind, &companyID, &scope.CompanyName, &scope.Domain, &scope.Net, &scope.Value, &scope.Source, &scope.Reason); err != nil {
+		var sourcesJSON []byte
+		if err := rows.Scan(&scope.ID, &scope.TaskID, &scope.Kind, &companyID, &scope.CompanyName, &scope.Domain, &scope.Net, &scope.Value, &scope.Source, &sourcesJSON, &scope.Reason); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(sourcesJSON, &scope.DiscoverySources); err != nil {
 			return nil, err
 		}
 		if companyID > 0 {

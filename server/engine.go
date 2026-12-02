@@ -155,6 +155,10 @@ type Engine struct {
 	// readiness reports whether a global LLM provider is configured — the signal behind
 	// Ready()/the llm_configured indicator. Wired once at startup; nil → not ready.
 	readiness func() bool
+	// pauseLLM persists a task-level LLM pause and cancels adjacent task surfaces
+	// such as the main Agent. Server wires it during startup; Engine keeps a safe
+	// fallback for focused tests that construct it directly.
+	pauseLLM func(t *Task, errorKind string) bool
 }
 
 type taskRuntime struct {
@@ -182,6 +186,26 @@ func (e *Engine) nextPlannerRound(taskID string) int {
 func (e *Engine) Pause(taskID string, cause error) {
 	e.paused.Store(taskID, true)
 	e.cancelExec(taskID, cause)
+}
+
+func (e *Engine) pauseTaskForLLM(t *Task, errorKind string) bool {
+	if t == nil || e.m == nil {
+		return false
+	}
+	if e.pauseLLM != nil {
+		return e.pauseLLM(t, errorKind)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	changed, err := e.m.ApplyTaskLLMPause(ctx, t.ID, errorKind)
+	if err != nil {
+		log.Printf("[task-llm] task %s 自动暂停持久化失败: %v", t.ID, err)
+		return false
+	}
+	if changed {
+		e.Pause(t.ID, agent.AbortLLMUnavailable)
+	}
+	return changed
 }
 
 var reWAFBlockSignal = regexp.MustCompile(`(?is)(?:\b(?:waf|web application firewall|cloudflare|akamai|imperva|incapsula|sucuri|mod_security|safeline|aliyun[ -]?waf|aws[ -]?waf|f5[ -]?(?:asm|advanced waf)|fortiweb)\b.{0,240}\b(?:block(?:ed)?|challenge|captcha|denied|forbidden|rate[ -]?limit)\b|\b(?:cf-mitigated|x-sucuri-block|attention required|security (?:check|challenge))\b)`)
@@ -603,6 +627,12 @@ func NewEngine(m *Manager) *Engine {
 		execCancel: map[string]context.CancelCauseFunc{}, execCtx: map[string]context.Context{},
 		work: map[int64]*workExecution{}, steerBox: map[int64][]string{},
 		runtimes: map[string]*taskRuntime{}}
+}
+
+// SetLLMPauseHandler installs the Server-owned LLM pause path. It must be set
+// during startup before task runtimes are restored.
+func (e *Engine) SetLLMPauseHandler(fn func(t *Task, errorKind string) bool) {
+	e.pauseLLM = fn
 }
 
 // registerWork records the cancel for the work currently running intentID.
@@ -1117,6 +1147,12 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		e.BeginLLMCall(t.ID)
 		met, reason, err := planner.Plan(ectx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, emit)
 		e.EndLLMCall(t.ID)
+		if errorKind, shouldPause := taskLLMPauseKind(err); shouldPause && ectx.Err() == nil && !e.isSettling(t.ID) {
+			if e.pauseTaskForLLM(t, errorKind) {
+				log.Printf("[task-llm] task %s 规划因 %s 自动暂停", t.ID, errorKind)
+				return
+			}
+		}
 		switch {
 		case err != nil && ectx.Err() == nil:
 			log.Printf("[planner] task %s 规划出错: %v", t.ID, err)
@@ -1388,6 +1424,11 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// if a pause cancelled this run mid-flight, return the intent to the frontier
 	// so it is re-claimed on resume — the worker will resume the prior LLM
 	// conversation from its transcript instead of restarting from scratch.
+	if errorKind, shouldPause := taskLLMPauseKind(err); shouldPause && !killed && ectx.Err() == nil && !e.isSettling(t.ID) {
+		if e.pauseTaskForLLM(t, errorKind) {
+			log.Printf("[task-llm] task %s 因 %s 自动暂停", t.ID, errorKind)
+		}
+	}
 	if ectx.Err() != nil && taskExecutionPaused(context.Cause(ectx)) {
 		if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
 			log.Printf("[worker %s] task %s 意图 #%d 任务暂停回退失败: %v", name, t.ID, intent.ID, err)
@@ -1514,7 +1555,7 @@ func taskExecutionPaused(cause error) bool {
 		return false
 	}
 	switch abort.Code {
-	case "paused_by_user", "paused_by_orchestrator", "waf_blocked", "paused_on_reload", "paused_race_guard",
+	case "paused_by_user", "paused_by_orchestrator", "waf_blocked", "llm_unavailable", "paused_on_reload", "paused_race_guard",
 		"queued_for_admission", "llm_unavailable_queued", "task_deleted", "run_window_closed":
 		return true
 	default:

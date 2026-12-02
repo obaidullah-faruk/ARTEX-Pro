@@ -144,6 +144,15 @@ func (n *Notifier) step(ctx context.Context) {
 		// 投递已经消耗过重试次数。
 		now := time.Now()
 		if ch.Mode == db.NotifyModeDigest {
+			priority, err := n.pg.CountReadyLLMErrorDeliveries(ctx, ch.ID, notifyMaxSendsPerChannelPerTick)
+			if err != nil {
+				log.Printf("[notify] 查询 LLM 异常优先投递失败 channel=%d: %v", ch.ID, err)
+			} else if priority > 0 {
+				allow := n.takeTokens(ch.ID, ch.RatePerMin, priority, now)
+				if allow > 0 {
+					n.stepLLMErrorRealtime(ctx, ch, allow, baseURL)
+				}
+			}
 			tokens, claimLimit := digestTickPlan()
 			if n.takeTokens(ch.ID, ch.RatePerMin, tokens, now) <= 0 {
 				continue
@@ -157,6 +166,17 @@ func (n *Notifier) step(ctx context.Context) {
 		}
 		n.stepRealtime(ctx, ch, allow, baseURL)
 	}
+}
+
+// stepLLMErrorRealtime gives operational task-pause alerts priority over the
+// channel's digest policy while preserving the normal durable retry pipeline.
+func (n *Notifier) stepLLMErrorRealtime(ctx context.Context, ch *db.NotificationChannel, allow int, baseURL string) {
+	deliveries, err := n.pg.ClaimLLMErrorDeliveries(ctx, ch.ID, allow, notifyLease)
+	if err != nil {
+		log.Printf("[notify] 领取 LLM 异常投递失败 channel=%d: %v", ch.ID, err)
+		return
+	}
+	n.sendRealtimeDeliveries(ctx, ch, deliveries, baseURL)
 }
 
 // digestTickPlan 返回汇总渠道本轮的令牌消耗与批次大小上界。
@@ -187,6 +207,10 @@ func (n *Notifier) stepRealtime(ctx context.Context, ch *db.NotificationChannel,
 		log.Printf("[notify] 领取实时投递失败 channel=%d: %v", ch.ID, err)
 		return
 	}
+	n.sendRealtimeDeliveries(ctx, ch, deliveries, baseURL)
+}
+
+func (n *Notifier) sendRealtimeDeliveries(ctx context.Context, ch *db.NotificationChannel, deliveries []*db.NotificationDelivery, baseURL string) {
 	if len(deliveries) == 0 {
 		return
 	}
@@ -424,6 +448,20 @@ func (n *Notifier) renderBatch(ctx context.Context, deliveries []*db.Notificatio
 
 // itemFor 把事件快照渲染成待推送条目，顺带解析资产名与详情回链。
 func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL string) (notify.Item, error) {
+	if snap.Kind == notify.EventTaskLLMError {
+		item := notify.Item{
+			TaskID:    snap.TaskID,
+			EventKind: snap.Kind,
+			Name:      snap.Name,
+			VulnClass: snap.VulnClass,
+			Severity:  snap.Severity,
+			Summary:   snap.Summary,
+		}
+		if baseURL != "" && snap.TaskID > 0 {
+			item.DetailURL = fmt.Sprintf("%s/function/tasks/detail?id=%d", baseURL, snap.TaskID)
+		}
+		return item, nil
+	}
 	assets, err := n.pg.NotificationAssetNames(ctx, snap.AssetIDs)
 	if err != nil {
 		// 资产名解析失败不该阻止推送：读不到名字比收不到通知轻得多，
@@ -432,6 +470,8 @@ func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL st
 	}
 	item := notify.Item{
 		FindingID:  snap.FindingID,
+		TaskID:     snap.TaskID,
+		EventKind:  snap.Kind,
 		Name:       snap.Name,
 		VulnClass:  snap.VulnClass,
 		Severity:   snap.Severity,

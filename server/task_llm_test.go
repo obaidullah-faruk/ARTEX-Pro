@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/wpsec/ARTEX-local/agent"
-	"github.com/wpsec/ARTEX-local/db"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
+	"github.com/wpsec/ARTEX-local/agent"
+	"github.com/wpsec/ARTEX-local/db"
 )
 
 type scriptedLLMProvider struct {
@@ -452,6 +452,49 @@ func TestTaskLLMRuntimeErrorSkipsWorkerReplay(t *testing.T) {
 	}
 	if !retryableWorkerModelError(harness.ReasonModelError, errors.New("temporary network error")) {
 		t.Fatal("ordinary model errors should retain the existing worker retry behavior")
+	}
+}
+
+func TestTaskLLMTimeoutRetriesOnlyTheRequest(t *testing.T) {
+	defer withZeroRetryBackoff()()
+	for _, tc := range []struct {
+		name      string
+		events    []llm.StreamEvent
+		wantCalls int
+	}{
+		{name: "before_output", wantCalls: 1 + sameProviderStreamRetries},
+		{name: "after_output", events: []llm.StreamEvent{{Type: llm.SETextDelta, Text: "partial"}}, wantCalls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := &scriptedLLMProvider{events: tc.events, err: context.DeadlineExceeded}
+			hooks := taskLLMStreamHooks{current: func() (taskLLMSelection, error) {
+				return taskLLMSelection{provider: provider}, nil
+			}}
+			_, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks))
+			if kind, ok := taskLLMPauseKind(err); !ok || kind != "request_timeout" {
+				t.Fatalf("超时暂停分类=%q,%v，err=%v", kind, ok, err)
+			}
+			if retryableWorkerModelError(harness.ReasonModelError, err) {
+				t.Fatal("同一 Work 的早前轮次可能已执行操作，不能重放整条意图")
+			}
+			if provider.calls != tc.wantCalls {
+				t.Fatalf("provider calls=%d, want %d", provider.calls, tc.wantCalls)
+			}
+		})
+	}
+	if isTaskLLMRequestTimeout(errors.New("status 400: invalid timeout argument")) {
+		t.Fatal("参数错误不应被识别为请求超时")
+	}
+}
+
+func TestTaskLLMQuotaWithoutTaskChainStillPauses(t *testing.T) {
+	err := &taskLLMError{taskID: "7", pauseKind: "quota_exhausted", cause: errors.New("billing credits exhausted")}
+	if retryableWorkerModelError(harness.ReasonModelError, err) {
+		t.Fatal("额度耗尽不应继续重放整条意图")
+	}
+	kind, ok := taskLLMPauseKind(err)
+	if !ok || kind != "quota_exhausted" {
+		t.Fatalf("全局或绑定 LLM 的额度耗尽应暂停，得到 %q,%v", kind, ok)
 	}
 }
 

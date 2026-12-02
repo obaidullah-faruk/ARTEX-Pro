@@ -127,7 +127,7 @@ func cyberspaceIPAddressDiscoverySupported(providerID string) bool {
 }
 
 func cyberspaceDiscoveryCapabilities(providerID string) []string {
-	var capabilities []string
+	capabilities := make([]string, 0)
 	if cyberspaceSubdomainDiscoverySupported(providerID) {
 		capabilities = append(capabilities, "子域名")
 	}

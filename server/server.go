@@ -178,6 +178,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.llmHealth = newLLMHealthRegistry(m.pg, s.goBackground)
 	seedInstalledSkillVisibility(m.pg, skillDir)
 	s.initSideQuestions()
+	s.engine.SetLLMPauseHandler(s.pauseTaskForLLM)
 	// 熔断阈值/冷却是失败路径上的热参数，启动时把全局重试策略推给 Registry 一次；
 	// 之后每次保存策略再推一次（saveLLMRetryPolicy）。
 	s.applyRetryPolicy()
@@ -304,6 +305,10 @@ func (s *Server) restoreTaskRuntimes() {
 	// restore persisted paused state (so a task paused before restart stays paused).
 	for _, t := range m.LoadExisting() {
 		lifecycle := t.lifecycleSnapshot()
+		if t.llmStateSnapshot().FailoverState == "chain_exhausted" && !lifecycle.Paused && !isTerminalStatus(lifecycle.Status) {
+			s.pauseTaskForLLM(t, "quota_exhausted")
+			lifecycle = t.lifecycleSnapshot()
+		}
 		// clear stale 'running' intents from a prior crash/restart (no live worker
 		// owns them) so they re-claim instead of spinning forever in the UI.
 		if n, _ := t.Store.ResetRunningIntents(); n > 0 {
@@ -4020,6 +4025,9 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 			s.engine.BeginLLMCall(t.ID)
 			_, err := ma.Chat(ctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, hooks, emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
 			s.engine.EndLLMCall(t.ID)
+			if errorKind, shouldPause := taskLLMPauseKind(err); shouldPause && ctx.Err() == nil {
+				s.pauseTaskForLLM(t, errorKind)
+			}
 			if err != nil && ctx.Err() == nil {
 				s.engine.emitActivity(t, db.Activity{Worker: "mainagent", Kind: "text", IsError: true, Summary: "（主 Agent 出错：" + err.Error() + "）", MainSeg: segPtr})
 			}

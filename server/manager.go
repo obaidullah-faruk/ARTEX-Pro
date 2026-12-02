@@ -1319,6 +1319,32 @@ func (m *Manager) ApplyTaskPause(id string) error {
 	return nil
 }
 
+// ApplyTaskLLMPause persists a recoverable LLM-caused pause. The conditional
+// database transition elects exactly one concurrent Worker to create the alert.
+func (m *Manager) ApplyTaskLLMPause(ctx context.Context, id, errorKind string) (bool, error) {
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return false, err
+	}
+	mode, changed, err := m.pg.PauseTaskForLLM(ctx, n, errorKind)
+	if err != nil || !changed {
+		return changed, err
+	}
+	m.mu.Lock()
+	if t := m.tasks[id]; t != nil {
+		t.updateLifecycle(func(state *taskLifecycleState) {
+			state.Paused = true
+			state.Queued = false
+			state.QueuedAt = 0
+			state.QueueMode = mode
+		})
+	}
+	m.mu.Unlock()
+	return true, nil
+}
+
 // EnqueueTask persists the concurrency hold and syncs the in-memory handle.
 func (m *Manager) EnqueueTask(id, mode string) error {
 	m.taskStateMu.Lock()

@@ -12,28 +12,13 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
+import { cyberspaceSourceLabels } from "@/lib/cyberspace-source-labels";
 import type {
   CyberspaceCandidateEvidence,
   CyberspaceDiscoveryRun,
   CyberspaceTaskCandidate,
   CyberspaceTaskCandidatePage,
 } from "@/lib/types";
-
-const providers: Record<string, string> = {
-  task_egress: "任务网络出口拦截",
-  // 历史证据键只用于渲染旧数据，不能据此推断当前数据模型。
-  task_member_approval: "人工确认的服务",
-  task_human_approval: "人工确认的服务",
-  fofa: "FOFA",
-  hunter_qax: "奇安信鹰图",
-  hunter_how: "hunter.how",
-  shodan: "Shodan",
-  zoomeye: "ZoomEye",
-  quake_360: "360 Quake",
-  virustotal: "VirusTotal",
-  chaos: "ProjectDiscovery Chaos",
-  securitytrails: "SecurityTrails",
-};
 
 const ownership: Record<string, string> = {
   same_root_domain: "同根域",
@@ -160,7 +145,7 @@ function EvidenceDetails({ evidence }: { evidence: CyberspaceCandidateEvidence }
     <dl className="space-y-1.5">
       <div>
         <dt className="inline font-medium">来源 </dt>
-        <dd className="inline">{listLabels(evidence.sources, providers)}</dd>
+        <dd className="inline">{listLabels(evidence.sources, cyberspaceSourceLabels)}</dd>
       </div>
       <div>
         <dt className="inline font-medium">归属依据 </dt>
@@ -186,7 +171,7 @@ function EvidenceDetails({ evidence }: { evidence: CyberspaceCandidateEvidence }
               {evidence.service_hints.map((hint) => (
                 <li key={JSON.stringify(hint)}>
                   {[
-                    listLabels([hint.source], providers),
+                    listLabels([hint.source], cyberspaceSourceLabels),
                     hint.host,
                     hint.connect_address && `连接地址 ${hint.connect_address}`,
                     hint.protocol,
@@ -393,7 +378,7 @@ function CandidateRow({
             {needsReview ? "证据有变化" : (handlingStatuses[item.handling_status] ?? item.handling_status)}
           </Badge>
           <span className="block break-words pl-4 text-muted-foreground text-xs">
-            {listLabels(item.evidence.sources, providers)} · {listLabels(item.evidence.ownership_evidence, ownership)}
+            {listLabels(item.evidence.sources, cyberspaceSourceLabels)} · {listLabels(item.evidence.ownership_evidence, ownership)}
           </span>
         </summary>
         <div className="space-y-3 break-words border-t p-3 text-sm">

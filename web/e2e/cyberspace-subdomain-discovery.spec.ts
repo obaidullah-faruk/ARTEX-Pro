@@ -123,6 +123,45 @@ test("new task requires red-team opt-in before selecting cyberspace providers", 
   expect(createRequest.body?.cyberspace_provider_ids).toEqual(["fofa"]);
 });
 
+test("cyberspace configuration tolerates a legacy null capability list", async ({ context, page, baseURL }) => {
+  if (!baseURL) throw new Error("Playwright baseURL is required");
+
+  const token = randomUUID();
+  await context.addCookies([{ name: authCookieName(new URL(baseURL).port), value: token, url: baseURL }]);
+  await context.addInitScript((value) => localStorage.setItem("artex_token", value), token);
+  await page.route("**/api/**", async (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === "/api/auth/status") {
+      await route.fulfill({ json: { initialized: true } });
+      return;
+    }
+    if (pathname === "/api/cyberspace-search/providers") {
+      await route.fulfill({
+        json: {
+          providers: [
+            {
+              id: "hunter_how",
+              name: "hunter.how",
+              credential: "API Key",
+              configured: true,
+              enabled: true,
+              asset_lookup_supported: false,
+              discovery_capabilities: null,
+            },
+          ],
+        },
+      });
+      return;
+    }
+    await route.fulfill({ json: {} });
+  });
+
+  await page.goto("/system/cyberspace-search");
+  await expect(page.getByRole("heading", { name: "网络空间搜索引擎（实验功能）" })).toBeVisible();
+  await expect(page.getByRole("list", { name: "搜索引擎配置" })).toBeVisible();
+  await expect(page.getByText("仅连接测试", { exact: true })).toBeVisible();
+});
+
 test("task candidate evidence keeps the prior assessment visible after a change", async ({ context, page, baseURL }) => {
   if (!baseURL) throw new Error("Playwright baseURL is required");
   const token = randomUUID();

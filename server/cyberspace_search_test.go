@@ -311,6 +311,24 @@ func TestCyberspaceConfigKeepsSecretsWriteOnly(t *testing.T) {
 	}
 }
 
+func TestCyberspaceProviderDTOUsesEmptyDiscoveryCapabilities(t *testing.T) {
+	provider, ok := cyberspaceProviderByID("hunter_how")
+	if !ok {
+		t.Fatal("hunter.how provider is missing")
+	}
+	dto := provider.dto(cyberspaceConfig{})
+	if dto.DiscoveryCapabilities == nil || len(dto.DiscoveryCapabilities) != 0 {
+		t.Fatalf("discovery capabilities = %#v, want non-nil empty slice", dto.DiscoveryCapabilities)
+	}
+	payload, err := json.Marshal(dto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(payload), `"discovery_capabilities":null`) {
+		t.Fatalf("provider DTO emitted null discovery capabilities: %s", payload)
+	}
+}
+
 func TestCyberspaceLegacyFOFAEmail(t *testing.T) {
 	provider, _ := cyberspaceProviderByID("fofa")
 	for _, p := range cyberspaceProviders {

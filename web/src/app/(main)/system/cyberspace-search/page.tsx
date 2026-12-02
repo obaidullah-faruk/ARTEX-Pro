@@ -120,6 +120,11 @@ function ProviderCard({
 }) {
   const toggleLabel = provider.enabled ? "停用" : "启用";
   const pending = switching === provider.id;
+  // 配置接口在旧版本中曾返回 null；页面必须把它视为没有该项能力，而非让单张卡片中断整个路由。
+  const discoveryCapabilities = Array.isArray(provider.discovery_capabilities) ? provider.discovery_capabilities : [];
+  const manualFingerprintCapabilities = Array.isArray(provider.manual_fingerprint_capabilities)
+    ? provider.manual_fingerprint_capabilities
+    : [];
   return (
     <li className="flex min-w-0">
       <Card className="min-w-0 flex-1 gap-0 py-4 transition-shadow hover:ring-foreground/20">
@@ -146,11 +151,9 @@ function ProviderCard({
                 <span className="font-mono">{provider.credential}</span>
                 <span>
                   {[
-                    provider.discovery_capabilities.length > 0 &&
-                      `自动发现：${provider.discovery_capabilities.join("、")}`,
+                    discoveryCapabilities.length > 0 && `自动发现：${discoveryCapabilities.join("、")}`,
                     provider.asset_lookup_supported && "任务资产核验",
-                    provider.manual_fingerprint_capabilities?.length &&
-                      `人工核验：${provider.manual_fingerprint_capabilities.join("、")}`,
+                    manualFingerprintCapabilities.length > 0 && `人工核验：${manualFingerprintCapabilities.join("、")}`,
                   ]
                     .filter(Boolean)
                     .join(" · ") || "仅连接测试"}

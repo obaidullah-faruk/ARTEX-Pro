@@ -139,6 +139,8 @@ type TaskScope struct {
 	Value       string `json:"value,omitempty"`
 	Source      string `json:"source"`
 	Reason      string `json:"reason,omitempty"`
+	// DiscoverySources exposes merged observations for display only.
+	DiscoverySources []string `json:"discovery_sources,omitempty"`
 }
 
 // stripHostPort drops a trailing :port from a host:port / ip:port / [ipv6]:port

@@ -1506,15 +1506,17 @@ CREATE TRIGGER trg_notification_channels_upd BEFORE UPDATE ON notification_chann
 -- finding 删除后事件不级联删除：与 findings 表「任务删除仍独立留存」的语义一致。
 CREATE TABLE IF NOT EXISTS notification_events (
     id         BIGSERIAL PRIMARY KEY,
-    -- finding_created | finding_status_changed
+    -- finding_created | finding_status_changed | task_llm_error
     kind       TEXT NOT NULL,
-    finding_id BIGINT NOT NULL,
+    finding_id BIGINT,
     snapshot   JSONB NOT NULL,
     -- fan-out 幂等标记：dispatcher 按此列取待分派事件，处理完置 true。
     -- 用列而非删行，以便投递历史能回溯到事件。
     fanned_out BOOLEAN NOT NULL DEFAULT false,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- 任务级运维事件（如 LLM 异常暂停）没有漏洞主体；存量漏洞事件仍保留 finding_id。
+ALTER TABLE notification_events ALTER COLUMN finding_id DROP NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_notification_events_pending
     ON notification_events(id) WHERE NOT fanned_out;
 

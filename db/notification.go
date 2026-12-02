@@ -72,7 +72,7 @@ func (c *NotificationChannel) IsEnabled() bool { return c.Enabled == nil || *c.E
 type NotificationEvent struct {
 	ID        int64           `json:"id"`
 	Kind      string          `json:"kind"`
-	FindingID int64           `json:"finding_id"`
+	FindingID *int64          `json:"finding_id,omitempty"`
 	Snapshot  json.RawMessage `json:"snapshot"`
 	CreatedAt time.Time       `json:"created_at"`
 }
@@ -246,6 +246,29 @@ func RecordNotificationEventTx(ctx context.Context, tx *sql.Tx, kind string, fin
 	return true
 }
 
+// RecordTaskNotificationEventTx 记录不隶属于漏洞的任务级通知事件。通知故障不能
+// 回滚已经完成的任务状态切换，所以沿用保存点隔离失败。
+func RecordTaskNotificationEventTx(ctx context.Context, tx *sql.Tx, kind string, snap notify.Snapshot) bool {
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		log.Printf("[notify] 序列化任务推送事件失败 task=%d: %v", snap.TaskID, err)
+		return false
+	}
+	if _, err := tx.ExecContext(ctx, `SAVEPOINT task_notify_event`); err != nil {
+		log.Printf("[notify] 建立任务推送保存点失败 task=%d: %v", snap.TaskID, err)
+		return false
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO notification_events(kind,finding_id,snapshot) VALUES($1,NULL,$2)`, kind, string(raw)); err != nil {
+		log.Printf("[notify] 写入任务推送事件失败 task=%d: %v", snap.TaskID, err)
+		if _, rbErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT task_notify_event`); rbErr != nil {
+			log.Printf("[notify] 回滚任务推送保存点失败 task=%d: %v", snap.TaskID, rbErr)
+		}
+		return false
+	}
+	_, _ = tx.ExecContext(ctx, `RELEASE SAVEPOINT task_notify_event`)
+	return true
+}
+
 // AddNotificationEvent 是 InsertNotificationEventTx 的独立事务版本，供不在
 // 既有事务里的调用点使用（如渠道的「发送测试消息」，它没有真实 finding）。
 func (d *DB) AddNotificationEvent(ctx context.Context, kind string, findingID int64, snap notify.Snapshot) (int64, error) {
@@ -257,6 +280,51 @@ func (d *DB) AddNotificationEvent(ctx context.Context, kind string, findingID in
 	err = d.QueryRowContext(ctx, `INSERT INTO notification_events(kind,finding_id,snapshot) VALUES($1,$2,$3) RETURNING id`,
 		kind, findingID, string(raw)).Scan(&id)
 	return id, err
+}
+
+// PauseTaskForLLM atomically persists a recoverable task pause and, when this
+// call wins the paused=false race, records one task-level notification event.
+// Notification insertion is intentionally best effort: a task must remain paused
+// even if the notification tables are temporarily unavailable.
+func (d *DB) PauseTaskForLLM(ctx context.Context, taskID int64, errorKind string) (queueMode string, changed bool, err error) {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return "", false, err
+	}
+	defer tx.Rollback() //nolint:errcheck // commit 后为 no-op
+
+	err = tx.QueryRowContext(ctx, `UPDATE tasks
+		SET paused=true, queued=false, queued_at=NULL
+		WHERE id=$1 AND deleted_at IS NULL AND paused=false
+		  AND status NOT IN ('done','failed','timeout')
+		RETURNING COALESCE(queue_mode,'')`, taskID).Scan(&queueMode)
+	if errors.Is(err, sql.ErrNoRows) {
+		if commitErr := tx.Commit(); commitErr != nil {
+			return "", false, commitErr
+		}
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+
+	summary := "LLM 请求超时，任务已暂停。请检查服务可用性或网络后继续任务。"
+	if errorKind == "quota_exhausted" {
+		summary = "任务 LLM 已无可用额度，任务已暂停；补充额度或调整配置后可继续任务。"
+	}
+	RecordTaskNotificationEventTx(ctx, tx, notify.EventTaskLLMError, notify.Snapshot{
+		Kind:         notify.EventTaskLLMError,
+		TaskID:       taskID,
+		Name:         fmt.Sprintf("任务 #%d 因 LLM 异常暂停", taskID),
+		VulnClass:    "LLM 异常",
+		Severity:     "high",
+		Summary:      summary,
+		LLMErrorKind: errorKind,
+	})
+	if err := tx.Commit(); err != nil {
+		return "", false, err
+	}
+	return queueMode, true, nil
 }
 
 // FanOutPendingEvents 把尚未分派的漏洞事件按当前启用的渠道展开成投递任务，
@@ -297,9 +365,13 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 	)
 	for rows.Next() {
 		var ev NotificationEvent
-		if err := rows.Scan(&ev.ID, &ev.Kind, &ev.FindingID, &ev.Snapshot); err != nil {
+		var findingID sql.NullInt64
+		if err := rows.Scan(&ev.ID, &ev.Kind, &findingID, &ev.Snapshot); err != nil {
 			rows.Close()
 			return 0, 0, err
+		}
+		if findingID.Valid {
+			ev.FindingID = &findingID.Int64
 		}
 		var snap notify.Snapshot
 		// 快照是我们自己写的，理论上必定可解析；解析失败不阻断投递流程，

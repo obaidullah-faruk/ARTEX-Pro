@@ -311,6 +311,22 @@ func TestNormalizeCyberspaceDiscoveryDomain(t *testing.T) {
 	}
 }
 
+func TestCyberspaceEdgeSignalsUseKnownSharedInfrastructureIndicators(t *testing.T) {
+	if got, want := cnameEdgeSignals([]string{
+		"assets.example.b-cdn.net", "origin.cdn77.org", "project.vercel-dns.com", "unrelated.example.invalid",
+	}), []string{"CNAME 指向 Bunny CDN", "CNAME 指向 CDN77", "CNAME 指向 Vercel"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("CNAME edge signals = %v, want %v", got, want)
+	}
+	if got, want := sharedEdgeServiceSignals([]db.TaskCyberspaceServiceHint{{
+		Server: "BunnyCDN", Organization: "Gcore", Title: "edgecast cache",
+	}}), []string{"被动服务标识 bunnycdn", "被动服务标识 edgecast", "被动服务标识 gcore"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("passive edge signals = %v, want %v", got, want)
+	}
+	if got := sharedEdgeServiceSignals([]db.TaskCyberspaceServiceHint{{ASN: "AS13335"}}); len(got) != 0 {
+		t.Fatalf("ASN alone must not classify a shared edge: %v", got)
+	}
+}
+
 func TestDiscoverTaskAttackSurfaceIntegration(t *testing.T) {
 	dsn := os.Getenv("ARTEX_TEST_PG_DSN")
 	if dsn == "" {

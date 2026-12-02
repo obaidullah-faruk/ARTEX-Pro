@@ -63,7 +63,7 @@ func (s *AssetStore) HasTaskCyberspaceSearchSelection(ctx context.Context, taskI
 		return false, fmt.Errorf("task store is unavailable")
 	}
 	var selected bool
-	err := s.db.QueryRowContext(ctx, `SELECT cyberspace_provider_ids IS NOT NULL
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(cardinality(cyberspace_provider_ids), 0) > 0
 FROM tasks WHERE id=$1 AND deleted_at IS NULL AND archived_at IS NULL`, taskID).Scan(&selected)
 	return selected, err
 }

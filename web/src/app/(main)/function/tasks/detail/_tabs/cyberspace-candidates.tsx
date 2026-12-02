@@ -82,6 +82,13 @@ const executionModes = {
   full_asset: "完整资产测试",
   approved_services: "仅批准服务",
 } as const;
+const wafStatuses: Record<string, string> = {
+  detected: "已识别，已降噪",
+  not_detected: "未识别",
+  blocked: "确认拦截，已暂停",
+  unavailable: "预检不可用",
+  not_applicable: "画像不适用",
+};
 
 type ExecutionMode = keyof typeof executionModes;
 type ServiceProfile = {
@@ -102,6 +109,36 @@ function isHTTPSService(protocol?: string, port?: string): boolean {
 
 function listLabels(values: string[], labels: Record<string, string>): string {
   return values.map((value) => (Object.hasOwn(labels, value) ? labels[value] : value)).join("、") || "未记录";
+}
+
+function legacyWAFStatus(evidence: NonNullable<CyberspaceTaskCandidate["waf_evidence"]>): "detected" | "not_detected" | "blocked" {
+  if (evidence.confirmed) return "blocked";
+  if (evidence.detected) return "detected";
+  return "not_detected";
+}
+
+function wafObservations(item: CyberspaceTaskCandidate) {
+  const evidence = item.waf_evidence;
+  if (!evidence) return [];
+  if (evidence.observations?.length) return evidence.observations;
+  return [{
+    target: evidence.target,
+    status: evidence.status ?? legacyWAFStatus(evidence),
+    source: evidence.source,
+    detected: evidence.detected,
+    confirmed: evidence.confirmed,
+    fingerprints: evidence.fingerprints,
+    detail: evidence.detail,
+    observed_at: evidence.observed_at,
+  }];
+}
+
+function hasWAFRisk(item: CyberspaceTaskCandidate): boolean {
+  return item.test_state === "waf_paused" || wafObservations(item).some((observation) => observation.detected || observation.confirmed);
+}
+
+function canReviewResult(item: CyberspaceTaskCandidate): boolean {
+  return ["completed", "needs_review", "waf_paused"].includes(item.test_state);
 }
 
 function displayTime(value?: string): string {
@@ -277,10 +314,14 @@ function CandidateRow({
   item,
   taskId,
   onDecided,
+  resultReviewSelected,
+  onResultReviewSelectionChange,
 }: {
   item: CyberspaceTaskCandidate;
   taskId: string;
   onDecided: () => void;
+  resultReviewSelected: boolean;
+  onResultReviewSelectionChange: (selected: boolean) => void;
 }) {
   const [reason, setReason] = React.useState("");
   const [executionMode, setExecutionMode] = React.useState<ExecutionMode>("approved_services");
@@ -289,6 +330,7 @@ function CandidateRow({
   const [saving, setSaving] = React.useState(false);
   const [resultReviewReason, setResultReviewReason] = React.useState(item.result_review_reason ?? "");
   const [reviewingResult, setReviewingResult] = React.useState(false);
+  const resultReviewHistory = item.result_review_history ?? [];
   const review = item.last_review;
   const changed = item.changed_fields ?? [];
   const needsReview = changed.length > 0;
@@ -365,14 +407,21 @@ function CandidateRow({
               {testStates[item.test_state] ?? item.test_state}
             </p>
 			{item.test_reason && <p>状态说明：{item.test_reason === "waf_confirmed_block" ? "已确认 WAF 拦截" : item.test_reason}</p>}
-			{item.waf_evidence && (
-			  <p>
-				WAF 证据：{item.waf_evidence.source}
-				{item.waf_evidence.fingerprints?.length ? ` · ${item.waf_evidence.fingerprints.join("、")}` : ""}
-				{item.waf_evidence.confirmed ? " · 已确认拦截" : " · 已进入低噪测试策略"}
-				{item.waf_evidence.observed_at ? ` · ${displayTime(item.waf_evidence.observed_at)}` : ""}
-			  </p>
-			)}
+            {item.waf_evidence && (
+              <section className="space-y-1">
+                <p>WAF 服务预检</p>
+                <ul className="list-disc space-y-1 pl-5">
+                  {wafObservations(item).map((observation) => (
+                    <li key={`${observation.target ?? item.domain}-${observation.source}`}>
+                      {observation.target ?? item.domain} · {wafStatuses[observation.status] ?? observation.status} · {observation.source}
+                      {observation.fingerprints?.length ? ` · ${observation.fingerprints.join("、")}` : ""}
+                      {observation.detail ? ` · ${observation.detail}` : ""}
+                      {observation.observed_at ? ` · ${displayTime(observation.observed_at)}` : ""}
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            )}
             {item.execution_mode && <p>执行模式：{executionModes[item.execution_mode]}</p>}
             <p>关联发现数：{item.finding_count}</p>
             {!!item.finding_summaries?.length && (
@@ -385,6 +434,13 @@ function CandidateRow({
             {(item.test_state === "completed" || item.test_state === "needs_review" || item.test_state === "waf_paused") && (
               <section className="mt-3 space-y-2 border-t pt-3 text-foreground">
                 <h4 className="font-medium">测试结果复核</h4>
+				<div className="flex items-center gap-2 text-muted-foreground text-xs">
+				  <Checkbox
+					checked={resultReviewSelected}
+					onCheckedChange={(checked) => onResultReviewSelectionChange(checked === true)}
+				  />
+				  <span>加入本页批量复核</span>
+				</div>
 	                {(item.test_state === "needs_review" || item.test_state === "waf_paused") && (
                   <p className="text-muted-foreground text-xs">
 	                    {item.test_state === "waf_paused"
@@ -392,7 +448,18 @@ function CandidateRow({
 	                      : "测试未正常完成，只能标记需要跟进；确认结果需所有测试意图正常完成。"}
                   </p>
                 )}
-                {item.result_review_status && (
+                {resultReviewHistory.length > 0 ? (
+				  <details className="text-muted-foreground text-xs">
+					<summary className="cursor-pointer font-medium">复核历史（{resultReviewHistory.length}）</summary>
+					<ul className="mt-1 list-disc space-y-1 pl-5">
+					  {[...resultReviewHistory].reverse().map((entry) => (
+						<li key={`${entry.reviewed_at}-${entry.status}-${entry.reason}`}>
+						  {entry.status === "confirmed" ? "已确认结果" : "需要跟进"} · {displayTime(entry.reviewed_at)} · {entry.reason}
+						</li>
+					  ))}
+					</ul>
+				  </details>
+				) : item.result_review_status && (
                   <p className="text-muted-foreground text-xs">
                     {item.result_review_status === "confirmed" ? "已确认结果" : "需要跟进"} · 复核时间{" "}
                     {displayTime(item.result_reviewed_at)}
@@ -583,6 +650,9 @@ export function CyberspaceCandidates({ taskId, onClose }: { taskId: string; onCl
 	const [discoveryRefresh, setDiscoveryRefresh] = React.useState(0);
 	const [filter, setFilter] = React.useState<"all" | "pending" | "result" | "waf" | "active">("all");
 	const [retryingDiscovery, setRetryingDiscovery] = React.useState(false);
+	const [selectedResultReviewIDs, setSelectedResultReviewIDs] = React.useState<string[]>([]);
+	const [batchResultReviewReason, setBatchResultReviewReason] = React.useState("");
+	const [reviewingResults, setReviewingResults] = React.useState(false);
   const [failed, setFailed] = React.useState(false);
   const { offset } = request;
 
@@ -620,6 +690,7 @@ export function CyberspaceCandidates({ taskId, onClose }: { taskId: string; onCl
     setPage(null);
     setFailed(false);
     setRequest({ offset: nextOffset });
+		setSelectedResultReviewIDs([]);
 		setDiscoveryRefresh((current) => current + 1);
   }
 
@@ -627,16 +698,50 @@ export function CyberspaceCandidates({ taskId, onClose }: { taskId: string; onCl
 	const counts = {
 		pending: items.filter((item) => item.handling_status === "pending" || (item.changed_fields?.length ?? 0) > 0).length,
 		result: items.filter((item) => ["completed", "needs_review", "waf_paused"].includes(item.test_state)).length,
-		waf: items.filter((item) => item.test_state === "waf_paused" || item.waf_evidence?.detected).length,
+		waf: items.filter(hasWAFRisk).length,
 		active: items.filter((item) => ["queued", "running", "paused"].includes(item.test_state)).length,
 	};
 	const visibleItems = items.filter((item) => {
 		if (filter === "pending") return item.handling_status === "pending" || (item.changed_fields?.length ?? 0) > 0;
 		if (filter === "result") return ["completed", "needs_review", "waf_paused"].includes(item.test_state);
-		if (filter === "waf") return item.test_state === "waf_paused" || item.waf_evidence?.detected === true;
+		if (filter === "waf") return hasWAFRisk(item);
 		if (filter === "active") return ["queued", "running", "paused"].includes(item.test_state);
 		return true;
 	});
+		const reviewableItems = visibleItems.filter(canReviewResult);
+		const selectedResultReviewItems = reviewableItems.filter((item) => selectedResultReviewIDs.includes(item.candidate_id));
+		const canBatchConfirm = selectedResultReviewItems.length > 0 && selectedResultReviewItems.every((item) => item.test_state === "completed");
+		function toggleResultReviewCandidate(candidateID: string, selected: boolean) {
+			setSelectedResultReviewIDs((current) => {
+				if (selected) return current.includes(candidateID) ? current : [...current, candidateID];
+				return current.filter((id) => id !== candidateID);
+			});
+		}
+		async function reviewSelectedResults(decision: "confirmed" | "follow_up") {
+			const reason = batchResultReviewReason.trim();
+			if (selectedResultReviewItems.length === 0 || reason.length < 2) {
+				toast.error("请选择结果候选并填写复核依据");
+				return;
+			}
+			if (decision === "confirmed" && !canBatchConfirm) {
+				toast.error("只有测试已完成的候选可以批量确认结果");
+				return;
+			}
+			setReviewingResults(true);
+			try {
+				await api.reviewTaskCyberspaceCandidateResults(
+					taskId,
+					selectedResultReviewItems.map((item) => ({ candidate_id: item.candidate_id, decision, reason })),
+				);
+				toast.success(decision === "confirmed" ? "已批量确认测试结果" : "已批量标记需要跟进");
+				setBatchResultReviewReason("");
+				load(offset);
+			} catch (error) {
+				toast.error(`批量结果复核失败：${(error as Error).message}`);
+			} finally {
+				setReviewingResults(false);
+			}
+		}
 	const latestRun = runs[0];
 	async function retryDiscovery() {
 		setRetryingDiscovery(true);
@@ -691,6 +796,54 @@ export function CyberspaceCandidates({ taskId, onClose }: { taskId: string; onCl
 			  </Button>
 			))}
 		  </div>
+		  {reviewableItems.length > 0 && (
+			<section className="space-y-2 rounded-md border p-3 text-sm">
+			  <div className="flex flex-wrap items-center justify-between gap-2">
+				<h4 className="font-medium">批量结果复核</h4>
+				<div className="flex gap-2">
+				  <Button
+					size="sm"
+					variant="outline"
+					disabled={reviewingResults}
+					onClick={() => setSelectedResultReviewIDs(reviewableItems.map((item) => item.candidate_id))}
+				  >
+					本页全选
+				  </Button>
+				  <Button size="sm" variant="outline" disabled={reviewingResults || selectedResultReviewIDs.length === 0} onClick={() => setSelectedResultReviewIDs([])}>
+					清除
+				  </Button>
+				</div>
+			  </div>
+			  <p className="text-muted-foreground text-xs">
+				已选择 {selectedResultReviewItems.length} 项。确认结果仅适用于测试已完成项；需要跟进可用于已暂停或需复核项。
+			  </p>
+			  <Textarea
+				value={batchResultReviewReason}
+				disabled={reviewingResults}
+				onChange={(event) => setBatchResultReviewReason(event.target.value)}
+				placeholder="填写本批次的集中复核依据"
+				rows={2}
+			  />
+			  <div className="flex flex-wrap gap-2">
+				<Button
+				  size="sm"
+				  disabled={reviewingResults || !canBatchConfirm || batchResultReviewReason.trim().length < 2}
+				  onClick={() => void reviewSelectedResults("confirmed")}
+				>
+				  {reviewingResults && <Spinner data-icon="inline-start" />}
+				  批量确认结果
+				</Button>
+				<Button
+				  size="sm"
+				  variant="outline"
+				  disabled={reviewingResults || selectedResultReviewItems.length === 0 || batchResultReviewReason.trim().length < 2}
+				  onClick={() => void reviewSelectedResults("follow_up")}
+				>
+				  批量标记需跟进
+				</Button>
+			  </div>
+			</section>
+		  )}
           {failed && (
             <p role="alert" className="text-destructive text-sm">
               无法读取搜索候选，请刷新重试。
@@ -705,7 +858,14 @@ export function CyberspaceCandidates({ taskId, onClose }: { taskId: string; onCl
 	          {page && visibleItems.length > 0 && (
             <ul className="space-y-2">
 	              {visibleItems.map((item) => (
-                <CandidateRow key={item.candidate_id} item={item} taskId={taskId} onDecided={() => load(0)} />
+                <CandidateRow
+				  key={item.candidate_id}
+				  item={item}
+				  taskId={taskId}
+				  onDecided={() => load(0)}
+				  resultReviewSelected={selectedResultReviewIDs.includes(item.candidate_id)}
+				  onResultReviewSelectionChange={(selected) => toggleResultReviewCandidate(item.candidate_id, selected)}
+				/>
               ))}
             </ul>
           )}

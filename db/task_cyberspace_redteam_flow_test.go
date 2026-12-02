@@ -105,4 +105,38 @@ func TestTaskCyberspaceRedteamResultAndEgressFlow(t *testing.T) {
 	if err := d.SetTaskCyberspaceCandidateResultReview(ctx, task.ID, candidates["exhausted.target.example.invalid"].ID, "follow_up", "测试配额结束，需要集中复核"); err != nil {
 		t.Fatalf("exhausted candidate follow-up: %v", err)
 	}
+	if err := d.SetTaskCyberspaceCandidateResultReviews(ctx, task.ID, []TaskCyberspaceCandidateResultReview{
+		{ID: candidates["done.target.example.invalid"].ID, Status: "follow_up", Reason: "准备验证批量复核的原子回滚"},
+		{ID: candidates["waf.target.example.invalid"].ID, Status: "confirmed", Reason: "暂停状态不能确认完整结果"},
+	}); err == nil {
+		t.Fatal("batch result review accepted an ineligible confirmation")
+	}
+	items, _, err = d.TaskCyberspaceCandidateViews(ctx, task.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	views = make(map[string]TaskCyberspaceCandidateView, len(items))
+	for _, item := range items {
+		views[item.Domain] = item
+	}
+	if item := views["done.target.example.invalid"]; item.ResultReviewStatus != "confirmed" || len(item.ResultReviewHistory) != 1 {
+		t.Fatalf("failed batch partially changed completed result: %+v", item)
+	}
+	if err := d.SetTaskCyberspaceCandidateResultReviews(ctx, task.ID, []TaskCyberspaceCandidateResultReview{
+		{ID: candidates["done.target.example.invalid"].ID, Status: "follow_up", Reason: "集中复核后需要补充验证"},
+		{ID: candidates["exhausted.target.example.invalid"].ID, Status: "follow_up", Reason: "集中复核后安排后续跟进"},
+	}); err != nil {
+		t.Fatalf("batch result review: %v", err)
+	}
+	items, _, err = d.TaskCyberspaceCandidateViews(ctx, task.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	views = make(map[string]TaskCyberspaceCandidateView, len(items))
+	for _, item := range items {
+		views[item.Domain] = item
+	}
+	if item := views["done.target.example.invalid"]; item.ResultReviewStatus != "follow_up" || len(item.ResultReviewHistory) != 2 || item.ResultReviewHistory[0].Status != "confirmed" || item.ResultReviewHistory[1].Status != "follow_up" {
+		t.Fatalf("completed result review history = %+v", item)
+	}
 }

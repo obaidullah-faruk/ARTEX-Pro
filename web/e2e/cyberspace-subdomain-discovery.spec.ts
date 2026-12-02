@@ -201,9 +201,11 @@ test("candidate drawer distinguishes a WAF-paused Work from a blocked new addres
   const token = randomUUID();
   await context.addCookies([{ name: authCookieName(new URL(baseURL).port), value: token, url: baseURL }]);
   await context.addInitScript((value) => localStorage.setItem("artex_token", value), token);
+	let batchReview: unknown;
 
   await page.route("**/api/**", async (route) => {
-    const { pathname } = new URL(route.request().url());
+	const request = route.request();
+	const { pathname } = new URL(request.url());
     if (pathname === "/api/tasks/42") {
       await route.fulfill({
         json: {
@@ -213,6 +215,11 @@ test("candidate drawer distinguishes a WAF-paused Work from a blocked new addres
       });
       return;
     }
+	if (pathname === "/api/tasks/42/cyberspace-candidates/result-reviews" && request.method() === "POST") {
+		batchReview = request.postDataJSON();
+		await route.fulfill({ json: { reviewed: 1 } });
+		return;
+	}
     if (pathname === "/api/tasks/42/cyberspace-candidates") {
       await route.fulfill({
         json: {
@@ -223,6 +230,35 @@ test("candidate drawer distinguishes a WAF-paused Work from a blocked new addres
               handling_status: "auto_accepted", execution_mode: "full_asset", authorization_matched: true,
               authorization_reason: "根域名 target.example.invalid", test_state: "waf_paused", test_reason: "waf_confirmed_block",
               finding_count: 2, finding_summaries: ["已保存的验证结果"],
+              waf_evidence: {
+                target: "https://app.target.example.invalid/",
+                status: "blocked",
+                source: "runtime_observation",
+                detected: true,
+                confirmed: true,
+                fingerprints: ["Cloudflare"],
+                observed_at: "2026-12-01T00:02:00Z",
+                observations: [
+                  {
+                    target: "https://app.target.example.invalid/",
+                    status: "detected",
+                    source: "wafw00f",
+                    detected: true,
+                    confirmed: false,
+                    fingerprints: ["Cloudflare"],
+                    observed_at: "2026-12-01T00:01:00Z",
+                  },
+                  {
+                    target: "https://app.target.example.invalid:8443/",
+                    status: "not_applicable",
+                    source: "wafw00f",
+                    detected: false,
+                    confirmed: false,
+                    detail: "显式 SNI 画像不能由 wafw00f 保留",
+                    observed_at: "2026-12-01T00:01:01Z",
+                  },
+                ],
+              },
             },
             {
               candidate_id: "egress-pending", domain: "redirected.example.invalid", collected_at: "2026-12-01T00:01:00Z",
@@ -252,9 +288,24 @@ test("candidate drawer distinguishes a WAF-paused Work from a blocked new addres
   await waf.getByText("app.target.example.invalid", { exact: true }).click();
   await expect(waf).toContainText("因 WAF 拦截已暂停");
   await expect(waf.getByText("状态说明：已确认 WAF 拦截", { exact: true })).toBeVisible();
+  await expect(waf.getByText("WAF 服务预检", { exact: true })).toBeVisible();
+  await expect(waf).toContainText("https://app.target.example.invalid/");
+  await expect(waf).toContainText("已识别，已降噪");
+  await expect(waf).toContainText("画像不适用");
+  await expect(waf).toContainText("显式 SNI 画像不能由 wafw00f 保留");
   await expect(waf.getByText("检测到明确 WAF 拦截，已暂停当前测试；可记录后续跟进，其他独立资产不受影响。", { exact: true })).toBeVisible();
   await expect(waf.getByRole("button", { name: "确认结果", exact: true })).toHaveCount(0);
   await expect(waf.getByRole("button", { name: "标记需跟进", exact: true })).toBeVisible();
+	await waf.getByRole("checkbox").check();
+	await drawer.getByPlaceholder("填写本批次的集中复核依据").fill("确认 WAF 拦截后等待人工安排后续路径");
+	await drawer.getByRole("button", { name: "批量标记需跟进", exact: true }).click();
+	await expect.poll(() => batchReview).toEqual({
+		reviews: [{
+			candidate_id: "waf-paused",
+			decision: "follow_up",
+			reason: "确认 WAF 拦截后等待人工安排后续路径",
+		}],
+	});
 
   const egress = drawer.locator("li.rounded-lg").filter({ hasText: "redirected.example.invalid" });
   await egress.getByText("redirected.example.invalid", { exact: true }).click();

@@ -35,26 +35,33 @@ type TaskCyberspaceCandidateReviewSnapshot struct {
 	Evidence   TaskCyberspaceCandidateEvidence `json:"evidence"`
 }
 
+type TaskCyberspaceCandidateResultReviewSnapshot struct {
+	Status     string    `json:"status"`
+	Reason     string    `json:"reason"`
+	ReviewedAt time.Time `json:"reviewed_at"`
+}
+
 type TaskCyberspaceCandidateView struct {
-	ID                   string                                 `json:"candidate_id"`
-	Domain               string                                 `json:"domain"`
-	CollectedAt          *time.Time                             `json:"collected_at,omitempty"`
-	Evidence             TaskCyberspaceCandidateEvidence        `json:"evidence"`
-	LastReview           *TaskCyberspaceCandidateReviewSnapshot `json:"last_review,omitempty"`
-	ChangedFields        []string                               `json:"changed_fields,omitempty"`
-	HandlingStatus       string                                 `json:"handling_status"`
-	HandlingReason       string                                 `json:"handling_reason,omitempty"`
-	ExecutionMode        string                                 `json:"execution_mode,omitempty"`
-	AuthorizationMatched bool                                   `json:"authorization_matched"`
-	AuthorizationReason  string                                 `json:"authorization_reason"`
-	TestState            string                                 `json:"test_state"`
-	TestReason           string                                 `json:"test_reason,omitempty"`
-	FindingCount         int                                    `json:"finding_count"`
-	FindingSummaries     []string                               `json:"finding_summaries,omitempty"`
-	ResultReviewStatus   string                                 `json:"result_review_status,omitempty"`
-	ResultReviewReason   string                                 `json:"result_review_reason,omitempty"`
-	ResultReviewedAt     *time.Time                             `json:"result_reviewed_at,omitempty"`
-	WAFEvidence          *TaskCyberspaceWAFEvidence             `json:"waf_evidence,omitempty"`
+	ID                   string                                        `json:"candidate_id"`
+	Domain               string                                        `json:"domain"`
+	CollectedAt          *time.Time                                    `json:"collected_at,omitempty"`
+	Evidence             TaskCyberspaceCandidateEvidence               `json:"evidence"`
+	LastReview           *TaskCyberspaceCandidateReviewSnapshot        `json:"last_review,omitempty"`
+	ChangedFields        []string                                      `json:"changed_fields,omitempty"`
+	HandlingStatus       string                                        `json:"handling_status"`
+	HandlingReason       string                                        `json:"handling_reason,omitempty"`
+	ExecutionMode        string                                        `json:"execution_mode,omitempty"`
+	AuthorizationMatched bool                                          `json:"authorization_matched"`
+	AuthorizationReason  string                                        `json:"authorization_reason"`
+	TestState            string                                        `json:"test_state"`
+	TestReason           string                                        `json:"test_reason,omitempty"`
+	FindingCount         int                                           `json:"finding_count"`
+	FindingSummaries     []string                                      `json:"finding_summaries,omitempty"`
+	ResultReviewStatus   string                                        `json:"result_review_status,omitempty"`
+	ResultReviewReason   string                                        `json:"result_review_reason,omitempty"`
+	ResultReviewedAt     *time.Time                                    `json:"result_reviewed_at,omitempty"`
+	ResultReviewHistory  []TaskCyberspaceCandidateResultReviewSnapshot `json:"result_review_history,omitempty"`
+	WAFEvidence          *TaskCyberspaceWAFEvidence                    `json:"waf_evidence,omitempty"`
 }
 
 func (d *DB) TaskCyberspaceCandidateViews(ctx context.Context, taskID int64, offset int) ([]TaskCyberspaceCandidateView, bool, error) {
@@ -142,7 +149,7 @@ COALESCE((SELECT CASE auth.kind
 	  )
 	  ORDER BY auth.id LIMIT 1),
  '未匹配创建任务时确认的授权范围')
-,c.result_review_status,c.result_review_reason,c.result_reviewed_at
+,c.result_review_status,c.result_review_reason,c.result_reviewed_at,COALESCE(c.result_review_history,'[]'::jsonb)
 FROM task_cyberspace_candidates c
 JOIN tasks t ON t.id=c.task_id AND t.deleted_at IS NULL AND t.archived_at IS NULL
 WHERE c.task_id=$1 ORDER BY c.domain LIMIT $2 OFFSET $3`, taskID, MaxTaskCyberspaceCandidatePage+1, offset)
@@ -153,9 +160,9 @@ WHERE c.task_id=$1 ORDER BY c.domain LIMIT $2 OFFSET $3`, taskID, MaxTaskCybersp
 	items := make([]TaskCyberspaceCandidateView, 0, MaxTaskCyberspaceCandidatePage)
 	for rows.Next() {
 		var item TaskCyberspaceCandidateView
-		var evidence, review, wafEvidence []byte
+		var evidence, review, wafEvidence, resultReviewHistory []byte
 		var findingSummaries string
-		if err := rows.Scan(&item.ID, &item.Domain, &item.CollectedAt, &evidence, &review, &wafEvidence, &item.HandlingStatus, &item.HandlingReason, &item.ExecutionMode, &item.TestState, &item.TestReason, &item.FindingCount, &findingSummaries, &item.AuthorizationMatched, &item.AuthorizationReason, &item.ResultReviewStatus, &item.ResultReviewReason, &item.ResultReviewedAt); err != nil {
+		if err := rows.Scan(&item.ID, &item.Domain, &item.CollectedAt, &evidence, &review, &wafEvidence, &item.HandlingStatus, &item.HandlingReason, &item.ExecutionMode, &item.TestState, &item.TestReason, &item.FindingCount, &findingSummaries, &item.AuthorizationMatched, &item.AuthorizationReason, &item.ResultReviewStatus, &item.ResultReviewReason, &item.ResultReviewedAt, &resultReviewHistory); err != nil {
 			return nil, false, err
 		}
 		if err := json.Unmarshal(evidence, &item.Evidence); err != nil {
@@ -178,6 +185,9 @@ WHERE c.task_id=$1 ORDER BY c.domain LIMIT $2 OFFSET $3`, taskID, MaxTaskCybersp
 			if item.LastReview != nil {
 				item.ChangedFields = candidateEvidenceChanges(item.LastReview.Evidence, item.Evidence)
 			}
+		}
+		if err := json.Unmarshal(resultReviewHistory, &item.ResultReviewHistory); err != nil {
+			return nil, false, fmt.Errorf("decode candidate result review history: %w", err)
 		}
 		items = append(items, item)
 	}

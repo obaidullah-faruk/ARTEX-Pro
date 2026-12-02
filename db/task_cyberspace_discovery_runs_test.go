@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -55,6 +56,19 @@ func TestTaskCyberspaceDiscoveryRunAndEvidenceRoundTrip(t *testing.T) {
 	if len(stored.DNSEvidence) != 1 || stored.DNSEvidence[0].CNAMEChain[1] != "edge.example.cdn" || stored.WAFEvidence == nil || stored.WAFEvidence.Source != "wafw00f" || !stored.WAFEvidence.Detected {
 		t.Fatalf("candidate evidence was not retained: %+v", stored)
 	}
+	if err := d.SaveTaskCyberspaceCandidateWAFEvidence(ctx, task.ID, candidate.Domain, TaskCyberspaceWAFEvidence{
+		Target: "https://app.target.example.invalid:8443/", Status: TaskCyberspaceWAFStatusNotApplicable,
+		Source: "wafw00f", Detail: "显式 SNI 画像不能由 wafw00f 保留", ObservedAt: resolvedAt.Add(time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stored, err = d.GetTaskCyberspaceCandidate(ctx, task.ID, candidate.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.WAFEvidence == nil || len(stored.WAFEvidence.Observations) != 2 || stored.WAFEvidence.Status != TaskCyberspaceWAFStatusNotApplicable {
+		t.Fatalf("service-level WAF evidence was not retained: %+v", stored.WAFEvidence)
+	}
 
 	run, err := d.StartTaskCyberspaceDiscoveryRun(ctx, task.ID, "target.example.invalid", []string{"fofa", "fofa", "shodan"})
 	if err != nil {
@@ -84,5 +98,59 @@ func TestTaskCyberspaceDiscoveryRunAndEvidenceRoundTrip(t *testing.T) {
 	retried, changed, err := d.RetryTaskCyberspaceDiscoveryRun(ctx, run.ID)
 	if err != nil || !changed || retried.State != "running" || retried.Attempt != 3 {
 		t.Fatalf("retry run = %+v changed=%t err=%v", retried, changed, err)
+	}
+}
+
+func TestTaskCyberspaceDiscoveryRetryIsAtomic(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	task, err := d.CreateTaskWithOptions("discovery retry atomic", "verify concurrent retries", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.DeleteTaskCascade(task.ID, true, false) })
+	run, err := d.StartTaskCyberspaceDiscoveryRun(t.Context(), task.ID, "target.example.invalid", []string{"fofa"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.CompleteTaskCyberspaceDiscoveryRun(t.Context(), run.ID, "failed", []string{"timeout"}, map[string]any{}, "timeout"); err != nil {
+		t.Fatal(err)
+	}
+
+	type result struct {
+		run     TaskCyberspaceDiscoveryRun
+		changed bool
+		err     error
+	}
+	results := make(chan result, 2)
+	var workers sync.WaitGroup
+	for range 2 {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			retry, changed, err := d.RetryTaskCyberspaceDiscoveryRun(context.Background(), run.ID)
+			results <- result{run: retry, changed: changed, err: err}
+		}()
+	}
+	workers.Wait()
+	close(results)
+
+	successes := 0
+	for result := range results {
+		if result.err != nil {
+			t.Fatal(result.err)
+		}
+		if result.changed {
+			successes++
+			if result.run.Attempt != 2 || result.run.State != "running" {
+				t.Fatalf("retry winner = %+v", result.run)
+			}
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("concurrent retries changed=%d, want 1", successes)
 	}
 }

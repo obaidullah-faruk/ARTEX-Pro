@@ -711,6 +711,7 @@ CREATE TABLE IF NOT EXISTS task_cyberspace_candidates (
     result_review_status TEXT NOT NULL DEFAULT '' CHECK (result_review_status IN ('','confirmed','follow_up')),
     result_review_reason TEXT NOT NULL DEFAULT '',
     result_reviewed_at TIMESTAMPTZ,
+    result_review_history JSONB NOT NULL DEFAULT '[]'::jsonb,
     scheduled_at       TIMESTAMPTZ,
     created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -718,7 +719,8 @@ CREATE TABLE IF NOT EXISTS task_cyberspace_candidates (
     UNIQUE(task_id, domain),
     CHECK (jsonb_typeof(service_hints)='array'),
     CHECK (jsonb_typeof(dns_evidence)='array'),
-    CHECK (jsonb_typeof(waf_evidence)='object')
+    CHECK (jsonb_typeof(waf_evidence)='object'),
+    CHECK (jsonb_typeof(result_review_history)='array')
 );
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS service_hints JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS related_addresses JSONB NOT NULL DEFAULT '[]'::jsonb;
@@ -730,9 +732,13 @@ ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS execution_mode T
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS result_review_status TEXT NOT NULL DEFAULT '';
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS result_review_reason TEXT NOT NULL DEFAULT '';
 ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS result_reviewed_at TIMESTAMPTZ;
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS result_review_history JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE task_cyberspace_candidates DROP CONSTRAINT IF EXISTS task_cyberspace_candidates_result_review_status_check;
 ALTER TABLE task_cyberspace_candidates ADD CONSTRAINT task_cyberspace_candidates_result_review_status_check
     CHECK (result_review_status IN ('','confirmed','follow_up'));
+ALTER TABLE task_cyberspace_candidates DROP CONSTRAINT IF EXISTS task_cyberspace_candidates_result_review_history_check;
+ALTER TABLE task_cyberspace_candidates ADD CONSTRAINT task_cyberspace_candidates_result_review_history_check
+    CHECK (jsonb_typeof(result_review_history)='array');
 ALTER TABLE task_cyberspace_candidates DROP CONSTRAINT IF EXISTS task_cyberspace_candidates_handling_status_check;
 ALTER TABLE task_cyberspace_candidates ADD CONSTRAINT task_cyberspace_candidates_handling_status_check
     CHECK (handling_status IN ('pending','auto_accepted','approved','rejected'));

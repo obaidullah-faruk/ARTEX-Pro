@@ -13,6 +13,7 @@ import (
 	"time"
 
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/wpsec/ARTEX-local/db"
 )
 
 const (
@@ -46,10 +47,18 @@ type WAFW00FProbeResult struct {
 	Source       string   `json:"source"`
 	Available    bool     `json:"available"`
 	Target       string   `json:"target"`
+	Status       string   `json:"status,omitempty"`
 	Detected     bool     `json:"detected"`
 	Fingerprints []string `json:"fingerprints,omitempty"`
 	TriggerURLs  []string `json:"trigger_urls,omitempty"`
+	Detail       string   `json:"detail,omitempty"`
 	Cached       bool     `json:"cached,omitempty"`
+}
+
+type wafw00fPreflightTarget struct {
+	Target string
+	Status string
+	Detail string
 }
 
 func (t *ToolSet) wafw00fProbe() actool.CoreTool {
@@ -115,8 +124,8 @@ func (t *ToolSet) wafw00fTarget(ctx context.Context, input wafw00fProbeInput) (s
 		if service.Scheme != "http" && service.Scheme != "https" {
 			return "", 0, fmt.Errorf("已批准服务不是 HTTP(S)")
 		}
-		if service.ConnectAddress != "" || service.HTTPHost != "" || service.TLSMode == "explicit" || service.TLSMode == "none" {
-			return "", 0, fmt.Errorf("该服务使用非标准连接画像；wafw00f 无法保留其 Host/SNI/连接地址语义，请使用 request_approved_service 的响应继续判断")
+		if service.ConnectAddress != "" || service.HTTPHost != "" || service.TLSMode == "explicit" || service.TLSMode == "none" || (service.Scheme == "https" && service.AllowInsecureTLS) {
+			return "", 0, fmt.Errorf("该服务使用非标准连接画像；wafw00f 无法保留其 TLS/Host/SNI/连接地址语义，请使用 request_approved_service 的响应继续判断")
 		}
 		return wafw00fURL(service.Scheme, service.Host, service.Port), timeout, nil
 	}
@@ -180,7 +189,7 @@ func executeWAFW00F(parent context.Context, target string, timeoutSeconds int) (
 	if commandErr != nil {
 		return WAFW00FProbeResult{}, fmt.Errorf("wafw00f 执行失败：%v", commandErr)
 	}
-	result := WAFW00FProbeResult{Source: "wafw00f", Available: true, Target: target}
+	result := WAFW00FProbeResult{Source: "wafw00f", Available: true, Target: target, Status: db.TaskCyberspaceWAFStatusNotDetected}
 	fingerprints := make(map[string]struct{})
 	triggerURLs := make(map[string]struct{})
 	for _, record := range records {
@@ -188,6 +197,7 @@ func executeWAFW00F(parent context.Context, target string, timeoutSeconds int) (
 			continue
 		}
 		result.Detected = true
+		result.Status = db.TaskCyberspaceWAFStatusDetected
 		fingerprint := strings.TrimSpace(record.Firewall)
 		if manufacturer := strings.TrimSpace(record.Manufacturer); manufacturer != "" && manufacturer != "None" && manufacturer != "Unknown" {
 			fingerprint += " (" + manufacturer + ")"
@@ -201,7 +211,163 @@ func executeWAFW00F(parent context.Context, target string, timeoutSeconds int) (
 	}
 	result.Fingerprints = sortedStrings(fingerprints)
 	result.TriggerURLs = sortedStrings(triggerURLs)
+	if !result.Detected {
+		result.Detail = "wafw00f 未识别到 WAF 指纹"
+	}
 	return result, nil
+}
+
+// preflightWAFW00F runs one serialized, low-frequency fingerprint probe for each
+// executable Web service declared by the current red-team intent. It reports an
+// explicit outcome for unsupported profiles instead of silently mutating Host/SNI
+// semantics just to make wafw00f fit.
+func (t *ToolSet) preflightWAFW00F(ctx context.Context, intent *db.Node, emit func(db.Activity)) {
+	if emit == nil || !RunInfoFrom(ctx).NetworkRestricted {
+		return
+	}
+	for _, candidate := range t.wafw00fPreflightTargets(ctx, intent) {
+		result := WAFW00FProbeResult{Source: "wafw00f", Target: candidate.Target, Status: candidate.Status, Detail: candidate.Detail}
+		if result.Status == "" {
+			probe, err := t.executeWAFW00FOnce(ctx, candidate.Target, 3)
+			if err != nil {
+				result.Status = db.TaskCyberspaceWAFStatusUnavailable
+				result.Detail = err.Error()
+			} else {
+				result = probe
+			}
+		}
+		raw, err := json.Marshal(result)
+		if err != nil {
+			continue
+		}
+		summary := "WAF 预检：" + result.Target + " · " + result.Status
+		if result.Detail != "" {
+			summary += " · " + result.Detail
+		}
+		emit(db.Activity{Kind: "tool_result", Tool: "detect_wafw00f", ToolUseID: "waf-preflight:" + result.Target, Summary: summary, Detail: string(raw)})
+	}
+}
+
+func (t *ToolSet) wafw00fPreflightTargets(ctx context.Context, intent *db.Node) []wafw00fPreflightTarget {
+	seen := make(map[string]struct{})
+	out := make([]wafw00fPreflightTarget, 0)
+	add := func(target, status, detail string) {
+		target = strings.TrimSpace(target)
+		if target == "" {
+			return
+		}
+		if _, exists := seen[target]; exists {
+			return
+		}
+		seen[target] = struct{}{}
+		out = append(out, wafw00fPreflightTarget{Target: target, Status: status, Detail: detail})
+	}
+	if len(t.approvedServices) > 0 {
+		for index, service := range t.approvedServices {
+			target := wafw00fURL(service.Scheme, service.Host, service.Port)
+			if _, _, err := t.wafw00fTarget(ctx, wafw00fProbeInput{Profile: index + 1}); err != nil {
+				add(target, db.TaskCyberspaceWAFStatusNotApplicable, "无法在不改变已批准服务画像的前提下执行 wafw00f："+err.Error())
+				continue
+			}
+			add(target, "", "")
+		}
+		return out
+	}
+	if intent == nil {
+		return out
+	}
+	var payload struct {
+		ExecutionMode string                         `json:"execution_mode"`
+		ScopeHost     string                         `json:"scope_host"`
+		Candidate     string                         `json:"candidate_domain"`
+		ServiceHints  []db.TaskCyberspaceServiceHint `json:"service_hints"`
+	}
+	if json.Unmarshal(intent.Payload, &payload) != nil {
+		return out
+	}
+	fallbackHost := strings.TrimSpace(payload.ScopeHost)
+	if fallbackHost == "" {
+		fallbackHost = strings.TrimSpace(payload.Candidate)
+	}
+	for _, service := range payload.ServiceHints {
+		host := strings.TrimSpace(service.Host)
+		if host == "" {
+			host = fallbackHost
+		}
+		if ip := net.ParseIP(host); ip == nil {
+			host = normalizeServiceHost(host)
+		} else {
+			host = ip.String()
+		}
+		port, err := strconv.Atoi(strings.TrimSpace(service.Port))
+		if host == "" || err != nil || port < 1 || port > 65535 {
+			continue
+		}
+		scheme := wafw00fServiceScheme(service.Protocol, port)
+		if scheme == "" {
+			continue
+		}
+		target := wafw00fURL(scheme, host, port)
+		if !wafw00fStandardServiceHint(service) {
+			add(target, db.TaskCyberspaceWAFStatusNotApplicable, "服务使用非标准连接画像；wafw00f 无法保留其 Host/SNI/连接地址语义")
+			continue
+		}
+		if _, _, err := t.wafw00fTarget(ctx, wafw00fProbeInput{Target: target}); err != nil {
+			add(target, db.TaskCyberspaceWAFStatusNotApplicable, "服务不满足当前任务授权或连接条件："+err.Error())
+			continue
+		}
+		add(target, "", "")
+	}
+	if len(out) != 0 || (payload.ExecutionMode != "" && payload.ExecutionMode != db.TaskCyberspaceExecutionFullAsset) {
+		return out
+	}
+	// A full-asset domain may not have passive service records yet. The two default
+	// Web ports are a bounded baseline only; approved-services mode never reaches it.
+	if ip := net.ParseIP(fallbackHost); ip == nil {
+		fallbackHost = normalizeServiceHost(fallbackHost)
+	} else {
+		fallbackHost = ip.String()
+	}
+	if fallbackHost == "" {
+		return out
+	}
+	for _, scheme := range []string{"https", "http"} {
+		port := 443
+		if scheme == "http" {
+			port = 80
+		}
+		target := wafw00fURL(scheme, fallbackHost, port)
+		if _, _, err := t.wafw00fTarget(ctx, wafw00fProbeInput{Target: target}); err != nil {
+			add(target, db.TaskCyberspaceWAFStatusNotApplicable, "默认 Web 预检不满足当前任务授权条件："+err.Error())
+			continue
+		}
+		add(target, "", "")
+	}
+	return out
+}
+
+func wafw00fStandardServiceHint(service db.TaskCyberspaceServiceHint) bool {
+	mode := strings.TrimSpace(service.TLSMode)
+	return strings.TrimSpace(service.ConnectAddress) == "" && strings.TrimSpace(service.HTTPHost) == "" &&
+		(mode == "" || mode == "auto") && strings.TrimSpace(service.TLSServerName) == "" && !service.AllowInsecureTLS
+}
+
+func wafw00fServiceScheme(protocol string, port int) string {
+	protocol = strings.ToLower(strings.TrimSpace(protocol))
+	if strings.Contains(protocol, "https") {
+		return "https"
+	}
+	if strings.Contains(protocol, "http") {
+		return "http"
+	}
+	switch port {
+	case 443, 8443, 9443:
+		return "https"
+	case 80, 3000, 5000, 7001, 8000, 8008, 8080, 8081, 8888, 9000, 9090:
+		return "http"
+	default:
+		return ""
+	}
 }
 
 func parseWAFW00FJSON(raw []byte) ([]wafw00fJSONRecord, error) {

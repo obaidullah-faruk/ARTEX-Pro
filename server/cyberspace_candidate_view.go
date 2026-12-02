@@ -557,3 +557,37 @@ func (s *Server) reviewCyberspaceCandidateResult(w http.ResponseWriter, r *http.
 		"candidate_id": id.String(), "result_review_status": body.Decision, "result_review_reason": body.Reason,
 	})
 }
+
+func (s *Server) reviewCyberspaceCandidateResults(w http.ResponseWriter, r *http.Request) {
+	task := s.cyberspaceEvidenceTask(w, r)
+	if task == nil {
+		return
+	}
+	var body struct {
+		Reviews []struct {
+			CandidateID string `json:"candidate_id"`
+			Decision    string `json:"decision"`
+			Reason      string `json:"reason"`
+		} `json:"reviews"`
+	}
+	if !decodeCyberspaceRequest(w, r, 64<<10, &body) || len(body.Reviews) == 0 || len(body.Reviews) > db.MaxTaskCyberspaceReviewBatch {
+		writeErr(w, http.StatusBadRequest, "批量结果复核内容无效")
+		return
+	}
+	reviews := make([]db.TaskCyberspaceCandidateResultReview, 0, len(body.Reviews))
+	for _, item := range body.Reviews {
+		id, err := uuid.Parse(strings.TrimSpace(item.CandidateID))
+		item.Decision = strings.TrimSpace(item.Decision)
+		item.Reason = strings.TrimSpace(item.Reason)
+		if err != nil || (item.Decision != "confirmed" && item.Decision != "follow_up") || len([]rune(item.Reason)) < 2 || len([]rune(item.Reason)) > 500 {
+			writeErr(w, http.StatusBadRequest, "每项需选择确认结果或需要跟进，并填写 2 到 500 字的复核依据")
+			return
+		}
+		reviews = append(reviews, db.TaskCyberspaceCandidateResultReview{ID: id.String(), Status: item.Decision, Reason: item.Reason})
+	}
+	if err := s.cyberspace.db.SetTaskCyberspaceCandidateResultReviews(r.Context(), task.ID, reviews); err != nil {
+		writeErr(w, http.StatusConflict, "存在测试未结束或状态已变化的候选；本次批量复核未保存，请刷新后重试")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"reviewed": len(reviews)})
+}

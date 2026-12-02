@@ -410,6 +410,9 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 			if len(row["result_review_reason"]) == 0 {
 				row["result_review_reason"] = json.RawMessage(`""`)
 			}
+			if len(row["result_review_history"]) == 0 {
+				row["result_review_history"] = json.RawMessage(`[]`)
+			}
 		}
 		var err error
 		raw, err = json.Marshal(rows)

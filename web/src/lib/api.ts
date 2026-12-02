@@ -642,6 +642,11 @@ export const api = {
       `/tasks/${encodeURIComponent(taskId)}/cyberspace-candidates/${encodeURIComponent(candidateId)}/result-review`,
       { decision, reason },
     ),
+  reviewTaskCyberspaceCandidateResults: (
+    taskId: string,
+    reviews: Array<{ candidate_id: string; decision: "confirmed" | "follow_up"; reason: string }>,
+  ) =>
+    post<{ reviewed: number }>(`/tasks/${encodeURIComponent(taskId)}/cyberspace-candidates/result-reviews`, { reviews }),
   saveTaskCyberspaceEvidence: (taskId: string, receipt: string) =>
     post<CyberspaceTaskEvidence>(`/tasks/${encodeURIComponent(taskId)}/cyberspace-evidence`, { receipt }),
   reviewTaskCyberspaceEvidence: (taskId: string, evidenceIds: string[], previousId?: string) =>

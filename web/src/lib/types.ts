@@ -1031,13 +1031,30 @@ export interface CyberspaceTaskCandidate {
   result_review_status?: "confirmed" | "follow_up";
   result_review_reason?: string;
   result_reviewed_at?: string;
+  result_review_history?: Array<{
+    status: "confirmed" | "follow_up";
+    reason: string;
+    reviewed_at: string;
+  }>;
   waf_evidence?: {
+    target?: string;
+    status?: "detected" | "not_detected" | "blocked" | "unavailable" | "not_applicable";
     source: string;
     detected: boolean;
     confirmed: boolean;
     fingerprints?: string[];
     detail?: string;
     observed_at?: string;
+    observations?: Array<{
+      target?: string;
+      status: "detected" | "not_detected" | "blocked" | "unavailable" | "not_applicable";
+      source: string;
+      detected: boolean;
+      confirmed: boolean;
+      fingerprints?: string[];
+      detail?: string;
+      observed_at?: string;
+    }>;
   };
 }
 

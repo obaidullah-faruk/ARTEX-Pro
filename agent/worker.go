@@ -397,6 +397,14 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx.SetOwnerNode(intent.ID)         // assets this worker discovers anchor to its intent → visible to the task
 	tsx.SetEnrich(enr)                  // async DNS/HTTP auto-completion for assets this worker writes
 	tsx.SetNotifyFinding(notifyFinding) // report_finding 落库时当场唤醒 planner，带上「哪个意图+finding」
+	ctx = WithRunInfo(ctx, RunInfo{
+		TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID,
+		NetworkRestricted: networkRestricted, EgressProxy: runProxyAddr, EgressCACert: w.proxyCACert,
+	})
+	// Run the WAF preflight before the model chooses its first network action. The
+	// result is emitted through the ordinary activity path, so Engine applies the
+	// same low-noise and pause policy as it does for a later tool observation.
+	tsx.preflightWAFW00F(ctx, intent, emit)
 	// base = built-in worker tools ∪ host tools (traffic) ∪ default tools (incl. Bash);
 	// then augment with the agent's visible skills/MCP. During the SDK settlement
 	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
@@ -404,10 +412,6 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// worker 刻意不给 MultiEdit/Glob/Grep：文件精改用 Edit、检索走 Bash(grep/find)，
 	// 收敛工具面、减少低价值调用。其余 SDK 默认工具(Read/Write/Edit/LS/Bash/Sleep)照常。
 	base = append(base, defaultToolsExcept("MultiEdit", "Glob", "Grep")...)
-	ctx = WithRunInfo(ctx, RunInfo{
-		TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID,
-		NetworkRestricted: networkRestricted, EgressProxy: runProxyAddr, EgressCACert: w.proxyCACert,
-	})
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
 

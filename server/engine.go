@@ -194,6 +194,8 @@ type wafSignal struct {
 	Confirmed        bool
 	BlockingResponse bool
 	Source           string
+	Target           string
+	Status           string
 	Fingerprints     []string
 	Detail           string
 }
@@ -219,30 +221,50 @@ func taskWAFSignal(name string, input, result []byte) (wafSignal, bool) {
 	confirmed := reWAFBlockSignal.Match(result)
 	detected := confirmed || reWAFDetectionSignal.Match(result) || strings.Contains(tool, "wafw00f")
 	blockingResponse := reHTTPBlockStatus.Match(result)
-	return wafSignal{Detected: detected, Confirmed: confirmed, BlockingResponse: blockingResponse, Source: "runtime_observation"}, detected || blockingResponse
+	status := ""
+	if confirmed {
+		status = db.TaskCyberspaceWAFStatusBlocked
+	} else if detected {
+		status = db.TaskCyberspaceWAFStatusDetected
+	}
+	return wafSignal{Detected: detected, Confirmed: confirmed, BlockingResponse: blockingResponse, Source: "runtime_observation", Status: status}, detected || blockingResponse
 }
 
 type wafw00fSignalResult struct {
 	Source       string   `json:"source"`
 	Available    bool     `json:"available"`
+	Target       string   `json:"target"`
+	Status       string   `json:"status"`
 	Detected     bool     `json:"detected"`
 	Fingerprints []string `json:"fingerprints"`
 	TriggerURLs  []string `json:"trigger_urls"`
+	Detail       string   `json:"detail"`
 }
 
 func wafw00fSignal(raw []byte) (wafSignal, bool) {
 	var result wafw00fSignalResult
-	if err := json.Unmarshal(raw, &result); err != nil || result.Source != "wafw00f" || !result.Available {
+	if err := json.Unmarshal(raw, &result); err != nil || result.Source != "wafw00f" {
 		return wafSignal{}, false
 	}
-	if !result.Detected {
+	status := result.Status
+	if status == "" {
+		if result.Detected {
+			status = db.TaskCyberspaceWAFStatusDetected
+		} else if result.Available {
+			status = db.TaskCyberspaceWAFStatusNotDetected
+		}
+	}
+	if !db.ValidTaskCyberspaceWAFStatus(status) {
 		return wafSignal{}, false
 	}
-	detail := "wafw00f 已识别 WAF 指纹"
-	if len(result.TriggerURLs) > 0 {
+	detail := result.Detail
+	if detail == "" && result.Detected {
+		detail = "wafw00f 已识别 WAF 指纹"
+	}
+	if len(result.TriggerURLs) > 0 && result.Detected {
 		detail += "；触发地址 " + strings.Join(result.TriggerURLs, "、")
 	}
-	return wafSignal{Detected: true, Source: "wafw00f", Fingerprints: result.Fingerprints, Detail: detail}, true
+	return wafSignal{Detected: result.Detected, Source: "wafw00f", Target: result.Target, Status: status, Fingerprints: result.Fingerprints, Detail: detail}, true
 }
 
 func taskWAFBlockSignal(name string, input, result []byte) bool {
@@ -267,11 +289,10 @@ func (e *Engine) noteWAFRisk(t *Task, intentID int64, tool string, signal wafSig
 		activity.NodeID = &intentID
 	}
 	e.emitActivity(t, activity)
-	e.persistCandidateWAFSignal(t, intentID, tool, signal)
 }
 
 func (e *Engine) persistCandidateWAFSignal(t *Task, intentID int64, tool string, signal wafSignal) {
-	if e == nil || e.m == nil || e.m.pg == nil || t == nil || intentID <= 0 || !signal.Detected {
+	if e == nil || e.m == nil || e.m.pg == nil || t == nil || intentID <= 0 || !db.ValidTaskCyberspaceWAFStatus(signal.Status) {
 		return
 	}
 	node, err := t.Store.GetNode(intentID)
@@ -295,7 +316,7 @@ func (e *Engine) persistCandidateWAFSignal(t *Task, intentID int64, tool string,
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if err := e.m.pg.SaveTaskCyberspaceCandidateWAFEvidence(ctx, taskID, payload.CandidateDomain, db.TaskCyberspaceWAFEvidence{
-		Source: signal.Source, Detected: signal.Detected, Confirmed: signal.Confirmed,
+		Target: signal.Target, Status: signal.Status, Source: signal.Source, Detected: signal.Detected, Confirmed: signal.Confirmed,
 		Fingerprints: signal.Fingerprints, Detail: detail, ObservedAt: time.Now().UTC(),
 	}); err != nil {
 		log.Printf("[waf-risk] task %s candidate %q: 保存 WAF 证据失败: %v", t.ID, payload.CandidateDomain, err)
@@ -1220,9 +1241,15 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// wrap the guard hooks so steer_work can inject a mid-run course-correction
 	// for THIS intent (drained before the worker's next tool call).
 	iid := intent.ID
+	var handleWAF func(tool string, signal wafSignal)
 	taskEmit := func(a db.Activity) {
 		nid := iid
 		a.NodeID, a.Worker = &nid, name
+		if strings.HasPrefix(a.ToolUseID, "waf-preflight:") && handleWAF != nil {
+			if signal, ok := taskWAFSignal(a.Tool, nil, []byte(a.Detail)); ok {
+				handleWAF(a.Tool, signal)
+			}
+		}
 		emit(a)
 	}
 	label := fmt.Sprintf("%s · #%d", name, iid)
@@ -1245,13 +1272,17 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		} else if selected && authorized {
 			var detectionNoted sync.Once
 			var defenseDetected atomic.Bool
-			hooks.onWAF = func(tool string, signal wafSignal) {
+			handleWAF = func(tool string, signal wafSignal) {
 				if signal.Detected {
 					defenseDetected.Store(true)
 				}
 				if !signal.Confirmed && signal.BlockingResponse && defenseDetected.Load() {
 					signal.Confirmed = true
 					signal.Detected = true
+					signal.Status = db.TaskCyberspaceWAFStatusBlocked
+				}
+				if db.ValidTaskCyberspaceWAFStatus(signal.Status) {
+					e.persistCandidateWAFSignal(t, iid, tool, signal)
 				}
 				if !signal.Detected {
 					return
@@ -1267,6 +1298,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 					}
 				})
 			}
+			hooks.onWAF = handleWAF
 		}
 	}
 	e.BeginLLMCall(t.ID)
@@ -1274,9 +1306,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	var wrote agent.WriteCounts
 	var err error
 	if hasChatMessage {
-		reason, wrote, err = worker.ExecuteWithMessage(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding, requestID, message)
+		reason, wrote, err = worker.ExecuteWithMessage(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, taskEmit, e.m.enrich, t.NotifyFinding, requestID, message)
 	} else {
-		reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding)
+		reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, taskEmit, e.m.enrich, t.NotifyFinding)
 	}
 	e.EndLLMCall(t.ID)
 	// model_error 收场 → 额外重跑几次（退避后再试）。仅在意图仍属本 work、任务
@@ -1293,9 +1325,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		}
 		e.BeginLLMCall(t.ID)
 		if hasChatMessage {
-			reason, wrote, err = worker.ExecuteWithMessage(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding, requestID, message)
+			reason, wrote, err = worker.ExecuteWithMessage(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, taskEmit, e.m.enrich, t.NotifyFinding, requestID, message)
 		} else {
-			reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding)
+			reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, taskEmit, e.m.enrich, t.NotifyFinding)
 		}
 		e.EndLLMCall(t.ID)
 	}

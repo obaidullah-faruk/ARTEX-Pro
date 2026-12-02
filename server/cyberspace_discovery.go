@@ -1196,7 +1196,12 @@ func sharedEdgeServiceSignals(hints []db.TaskCyberspaceServiceHint) []string {
 	signals := make(map[string]struct{})
 	for _, hint := range hints {
 		banner := strings.ToLower(hint.Title + " " + hint.Server + " " + hint.Organization + " " + hint.ASN)
-		for _, marker := range []string{"cloudflare", "cloudfront", "akamai", "fastly", "imperva", "incapsula", "sucuri", "stackpath", "azure front door", "aws waf", "aliyun waf", "safeline", "fortiweb"} {
+		for _, marker := range []string{
+			"cloudflare", "cloudfront", "akamai", "fastly", "imperva", "incapsula", "sucuri", "stackpath",
+			"azure front door", "azure cdn", "aws waf", "aliyun waf", "aliyun dcdn", "safeline", "fortiweb",
+			"bunnycdn", "cdn77", "edgecast", "edgio", "gcore", "gcorelabs", "cachefly", "keycdn",
+			"arvancloud", "ddos-guard", "vercel", "netlify", "github pages", "github.io", "huaweicloud cdn",
+		} {
 			if strings.Contains(banner, marker) {
 				signals["被动服务标识 "+marker] = struct{}{}
 			}
@@ -1212,6 +1217,12 @@ func cnameEdgeSignals(chain []string) []string {
 			"cloudflare.net": "Cloudflare", "cloudfront.net": "CloudFront", "fastly.net": "Fastly",
 			"akamaiedge.net": "Akamai", "edgesuite.net": "Akamai", "edgekey.net": "Akamai",
 			"incapdns.net": "Imperva", "impervadns.net": "Imperva", "azurefd.net": "Azure Front Door",
+			"azureedge.net": "Azure CDN", "cdn77.org": "CDN77", "cdn77-ssl.net": "CDN77",
+			"b-cdn.net": "Bunny CDN", "bunnycdn.net": "Bunny CDN", "edgecastcdn.net": "Edgecast",
+			"systemcdn.net": "Edgecast", "netdna-cdn.com": "StackPath", "stackpathdns.com": "StackPath",
+			"gcorelabs.net": "Gcore", "gcore.com": "Gcore", "cachefly.net": "CacheFly",
+			"vercel-dns.com": "Vercel", "netlify.app": "Netlify", "github.io": "GitHub Pages",
+			"kunlunca.com": "Alibaba Cloud CDN", "cdngslb.com": "Alibaba Cloud CDN", "hwcdn.net": "Huawei Cloud CDN",
 		} {
 			if item == suffix || strings.HasSuffix(item, "."+suffix) {
 				signals["CNAME 指向 "+provider] = struct{}{}

@@ -2,7 +2,9 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -17,6 +19,12 @@ const (
 
 	TaskCyberspaceExecutionFullAsset        = "full_asset"
 	TaskCyberspaceExecutionApprovedServices = "approved_services"
+
+	TaskCyberspaceWAFStatusDetected      = "detected"
+	TaskCyberspaceWAFStatusNotDetected   = "not_detected"
+	TaskCyberspaceWAFStatusBlocked       = "blocked"
+	TaskCyberspaceWAFStatusUnavailable   = "unavailable"
+	TaskCyberspaceWAFStatusNotApplicable = "not_applicable"
 )
 
 type TaskCyberspaceCandidate struct {
@@ -64,15 +72,32 @@ type TaskCyberspaceDNSEvidence struct {
 	ResolvedAt  time.Time `json:"resolved_at"`
 }
 
-// TaskCyberspaceWAFEvidence stores the newest structured WAF observation. The
-// activity trace remains the complete historical record for each observation.
-type TaskCyberspaceWAFEvidence struct {
+// TaskCyberspaceWAFObservation keeps one service-level WAF posture. A candidate
+// can expose several Web services, so flattening their outcomes would hide an
+// unsupported SNI profile behind a separate detected service.
+type TaskCyberspaceWAFObservation struct {
+	Target       string    `json:"target,omitempty"`
+	Status       string    `json:"status"`
 	Source       string    `json:"source"`
 	Detected     bool      `json:"detected"`
 	Confirmed    bool      `json:"confirmed"`
 	Fingerprints []string  `json:"fingerprints,omitempty"`
 	Detail       string    `json:"detail,omitempty"`
 	ObservedAt   time.Time `json:"observed_at"`
+}
+
+// TaskCyberspaceWAFEvidence exposes the latest observation for compatibility
+// while retaining the current state of every preflighted Web service.
+type TaskCyberspaceWAFEvidence struct {
+	Target       string                         `json:"target,omitempty"`
+	Status       string                         `json:"status,omitempty"`
+	Source       string                         `json:"source"`
+	Detected     bool                           `json:"detected"`
+	Confirmed    bool                           `json:"confirmed"`
+	Fingerprints []string                       `json:"fingerprints,omitempty"`
+	Detail       string                         `json:"detail,omitempty"`
+	ObservedAt   time.Time                      `json:"observed_at"`
+	Observations []TaskCyberspaceWAFObservation `json:"observations,omitempty"`
 }
 
 func ValidTaskCyberspaceExecutionMode(mode string) bool {
@@ -83,6 +108,12 @@ type TaskCyberspaceCandidateReview struct {
 	ID         string
 	Priority   string
 	Assessment string
+}
+
+type TaskCyberspaceCandidateResultReview struct {
+	ID     string
+	Status string
+	Reason string
 }
 
 func (d *DB) SaveTaskCyberspaceCandidates(ctx context.Context, taskID int64, candidates []TaskCyberspaceCandidate) error {
@@ -183,6 +214,7 @@ ON CONFLICT(task_id,domain) DO UPDATE SET
   result_review_status=CASE WHEN EXCLUDED.sources @> ARRAY['task_egress']::text[] THEN NULL ELSE c.result_review_status END,
   result_review_reason=CASE WHEN EXCLUDED.sources @> ARRAY['task_egress']::text[] THEN '' ELSE c.result_review_reason END,
   result_reviewed_at=CASE WHEN EXCLUDED.sources @> ARRAY['task_egress']::text[] THEN NULL ELSE c.result_reviewed_at END,
+  result_review_history=CASE WHEN EXCLUDED.sources @> ARRAY['task_egress']::text[] THEN '[]'::jsonb ELSE c.result_review_history END,
   collected_at=EXCLUDED.collected_at,
   last_review=`+candidateStoredReviewSQL+`,
 	priority='',assessment='',updated_at=now()`, candidate.ID, taskID, candidate.Domain, candidate.ICP, candidate.Sources, candidate.Relation, candidate.OwnershipEvidence, string(serviceHints), string(relatedAddresses), string(dnsEvidence), string(wafEvidence), handlingStatus, candidate.HandlingReason, executionMode)
@@ -337,12 +369,40 @@ WHERE task_id=$1 AND id=$2::uuid AND scheduled_at IS NULL AND handling_status='p
 }
 
 func (d *DB) SetTaskCyberspaceCandidateResultReview(ctx context.Context, taskID int64, candidateID, status, reason string) error {
-	reason = strings.TrimSpace(reason)
-	if taskID <= 0 || candidateID == "" || (status != "confirmed" && status != "follow_up") || len([]rune(reason)) < 2 || len([]rune(reason)) > 500 {
-		return fmt.Errorf("invalid cyberspace result review")
+	return d.SetTaskCyberspaceCandidateResultReviews(ctx, taskID, []TaskCyberspaceCandidateResultReview{{
+		ID: candidateID, Status: status, Reason: reason,
+	}})
+}
+
+func (d *DB) SetTaskCyberspaceCandidateResultReviews(ctx context.Context, taskID int64, reviews []TaskCyberspaceCandidateResultReview) error {
+	if taskID <= 0 || len(reviews) == 0 || len(reviews) > MaxTaskCyberspaceReviewBatch {
+		return fmt.Errorf("invalid cyberspace result review batch")
 	}
-	result, err := d.ExecContext(ctx, `UPDATE task_cyberspace_candidates c
-SET result_review_status=$3,result_review_reason=$4,result_reviewed_at=now(),updated_at=now()
+	seen := make(map[string]struct{}, len(reviews))
+	for index := range reviews {
+		review := &reviews[index]
+		review.ID = strings.TrimSpace(review.ID)
+		review.Status = strings.TrimSpace(review.Status)
+		review.Reason = strings.TrimSpace(review.Reason)
+		if _, err := uuid.Parse(review.ID); err != nil || (review.Status != "confirmed" && review.Status != "follow_up") || len([]rune(review.Reason)) < 2 || len([]rune(review.Reason)) > 500 {
+			return fmt.Errorf("invalid cyberspace result review")
+		}
+		if _, duplicate := seen[review.ID]; duplicate {
+			return fmt.Errorf("duplicate cyberspace result review candidate")
+		}
+		seen[review.ID] = struct{}{}
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	for _, review := range reviews {
+		result, err := tx.ExecContext(ctx, `UPDATE task_cyberspace_candidates c
+	SET result_review_status=$3,result_review_reason=$4,result_reviewed_at=now(),
+	    result_review_history=COALESCE(c.result_review_history,'[]'::jsonb) || jsonb_build_array(
+	      jsonb_build_object('status',$3::text,'reason',$4::text,'reviewed_at',now())
+	    ),updated_at=now()
 WHERE c.task_id=$1 AND c.id=$2::uuid
   AND EXISTS (
     SELECT 1 FROM tasks t
@@ -370,46 +430,128 @@ WHERE c.task_id=$1 AND c.id=$2::uuid
     WHERE t.id=c.task_id AND n.kind='intent' AND n.payload->>'source'='cyberspace_search'
       AND (a.domain=c.domain OR a.ip=c.domain OR n.payload->>'candidate_domain'=c.domain)
 	      AND n.state <> 'done'
-  ))`, taskID, candidateID, status, strings.TrimSpace(reason))
-	if err != nil {
-		return err
+	  ))`, taskID, review.ID, review.Status, review.Reason)
+		if err != nil {
+			return err
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if changed != 1 {
+			return fmt.Errorf("candidate is unavailable or its test has not finished")
+		}
 	}
-	changed, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if changed != 1 {
-		return fmt.Errorf("candidate is unavailable or its test has not finished")
-	}
-	return nil
+	return tx.Commit()
 }
 
-// SaveTaskCyberspaceCandidateWAFEvidence records the current WAF posture without
-// changing the approval or test state. A detection is a traffic-shaping signal,
-// not proof that the target can no longer be tested.
+// SaveTaskCyberspaceCandidateWAFEvidence records the latest posture for one
+// service without replacing other service outcomes on the same candidate. A
+// detection is a traffic-shaping signal, not proof that the target cannot be
+// tested.
 func (d *DB) SaveTaskCyberspaceCandidateWAFEvidence(ctx context.Context, taskID int64, domain string, evidence TaskCyberspaceWAFEvidence) error {
 	domain = strings.TrimSpace(domain)
-	if taskID <= 0 || domain == "" || evidence.Source == "" || evidence.ObservedAt.IsZero() {
+	if evidence.Status == "" {
+		switch {
+		case evidence.Confirmed:
+			evidence.Status = TaskCyberspaceWAFStatusBlocked
+		case evidence.Detected:
+			evidence.Status = TaskCyberspaceWAFStatusDetected
+		default:
+			evidence.Status = TaskCyberspaceWAFStatusNotDetected
+		}
+	}
+	if taskID <= 0 || domain == "" || evidence.Source == "" || evidence.ObservedAt.IsZero() || !ValidTaskCyberspaceWAFStatus(evidence.Status) {
 		return fmt.Errorf("invalid cyberspace WAF evidence")
 	}
-	raw, err := json.Marshal(evidence)
+	if evidence.Confirmed {
+		evidence.Status = TaskCyberspaceWAFStatusBlocked
+		evidence.Detected = true
+	}
+	if evidence.Target == "" {
+		evidence.Target = domain
+	}
+	observation := TaskCyberspaceWAFObservation{
+		Target: evidence.Target, Status: evidence.Status, Source: evidence.Source,
+		Detected: evidence.Detected, Confirmed: evidence.Confirmed, Fingerprints: evidence.Fingerprints,
+		Detail: evidence.Detail, ObservedAt: evidence.ObservedAt,
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	var previousRaw []byte
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(waf_evidence::text,'{}') FROM task_cyberspace_candidates
+	WHERE task_id=$1 AND domain=$2 FOR UPDATE`, taskID, domain).Scan(&previousRaw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("cyberspace candidate is unavailable")
+		}
+		return err
+	}
+	var current TaskCyberspaceWAFEvidence
+	if len(previousRaw) > 0 && string(previousRaw) != "{}" {
+		if err := json.Unmarshal(previousRaw, &current); err != nil {
+			return fmt.Errorf("decode cyberspace WAF evidence: %w", err)
+		}
+	}
+	current.Observations = upsertTaskCyberspaceWAFObservation(current, observation)
+	current.Target = observation.Target
+	current.Status = observation.Status
+	current.Source = observation.Source
+	current.Detected = observation.Detected
+	current.Confirmed = observation.Confirmed
+	current.Fingerprints = observation.Fingerprints
+	current.Detail = observation.Detail
+	current.ObservedAt = observation.ObservedAt
+	raw, err := json.Marshal(current)
 	if err != nil {
 		return fmt.Errorf("encode cyberspace WAF evidence: %w", err)
 	}
-	result, err := d.ExecContext(ctx, `UPDATE task_cyberspace_candidates
-SET waf_evidence=$3::jsonb,updated_at=now()
-WHERE task_id=$1 AND domain=$2`, taskID, domain, string(raw))
-	if err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE task_cyberspace_candidates
+	SET waf_evidence=$3::jsonb,updated_at=now()
+	WHERE task_id=$1 AND domain=$2`, taskID, domain, string(raw)); err != nil {
 		return err
 	}
-	changed, err := result.RowsAffected()
-	if err != nil {
-		return err
+	return tx.Commit()
+}
+
+func ValidTaskCyberspaceWAFStatus(status string) bool {
+	switch status {
+	case TaskCyberspaceWAFStatusDetected, TaskCyberspaceWAFStatusNotDetected,
+		TaskCyberspaceWAFStatusBlocked, TaskCyberspaceWAFStatusUnavailable,
+		TaskCyberspaceWAFStatusNotApplicable:
+		return true
+	default:
+		return false
 	}
-	if changed != 1 {
-		return fmt.Errorf("cyberspace candidate is unavailable")
+}
+
+func upsertTaskCyberspaceWAFObservation(current TaskCyberspaceWAFEvidence, observation TaskCyberspaceWAFObservation) []TaskCyberspaceWAFObservation {
+	observations := append([]TaskCyberspaceWAFObservation(nil), current.Observations...)
+	if len(observations) == 0 && current.Source != "" && !current.ObservedAt.IsZero() {
+		legacyStatus := current.Status
+		if !ValidTaskCyberspaceWAFStatus(legacyStatus) {
+			if current.Confirmed {
+				legacyStatus = TaskCyberspaceWAFStatusBlocked
+			} else if current.Detected {
+				legacyStatus = TaskCyberspaceWAFStatusDetected
+			} else {
+				legacyStatus = TaskCyberspaceWAFStatusNotDetected
+			}
+		}
+		observations = append(observations, TaskCyberspaceWAFObservation{
+			Target: current.Target, Status: legacyStatus, Source: current.Source, Detected: current.Detected,
+			Confirmed: current.Confirmed, Fingerprints: current.Fingerprints, Detail: current.Detail, ObservedAt: current.ObservedAt,
+		})
 	}
-	return nil
+	for index := range observations {
+		if observations[index].Target == observation.Target {
+			observations[index] = observation
+			return observations
+		}
+	}
+	return append(observations, observation)
 }
 
 func (d *DB) UpdateTaskCyberspaceCandidateReviews(ctx context.Context, taskID int64, reviews []TaskCyberspaceCandidateReview) error {

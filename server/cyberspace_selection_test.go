@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -68,6 +69,13 @@ func TestCyberspaceTaskProviderSelection(t *testing.T) {
 		if !empty {
 			t.Fatal("expected an explicit empty provider list")
 		}
+		selected, err := pg.Assets().HasTaskCyberspaceSearchSelection(context.Background(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if selected {
+			t.Fatal("an empty provider list must not activate red-team execution controls")
+		}
 	})
 	calls := 0
 	c.client.Transport = cyberspaceRoundTripFunc(func(r *http.Request) (*http.Response, error) {
@@ -115,6 +123,13 @@ func TestCyberspaceTaskProviderSelection(t *testing.T) {
 					t.Errorf("remove fixture task: %v", err)
 				}
 			}()
+			selected, err := pg.Assets().HasTaskCyberspaceSearchSelection(context.Background(), task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if selected != (len(tc.ids) > 0) {
+				t.Fatalf("red-team execution selection = %t, want %t for providers %v", selected, len(tc.ids) > 0, tc.ids)
+			}
 			const ip = "8.8.8.8"
 			as := pg.Assets()
 			if _, err := as.RegisterTaskAssetScopes(task.ID, []db.ScopeInput{{Kind: "ip", Value: ip}}); err != nil {

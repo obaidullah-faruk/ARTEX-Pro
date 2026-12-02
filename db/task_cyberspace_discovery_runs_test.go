@@ -2,12 +2,43 @@ package db
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 )
+
+func TestTaskCyberspaceDiscoveryHistoryReadsProviders(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	task, err := d.CreateTask("history read regression", "verify stored provider lists", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := d.DeleteTaskCascade(task.ID, true, false); err != nil {
+			t.Errorf("clean up history fixture: %v", err)
+		}
+	})
+	for _, providers := range [][]string{{}, {"fofa", "shodan"}} {
+		if _, err := d.ExecContext(t.Context(), `INSERT INTO task_cyberspace_discovery_runs(task_id,target,providers,state)
+VALUES($1,'inventory.example.invalid',$2,'completed')`, task.ID, providers); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runs, err := d.TaskCyberspaceDiscoveryRuns(t.Context(), task.ID, 10)
+	if err != nil || len(runs) != 2 {
+		t.Fatalf("history rows=%+v err=%v", runs, err)
+	}
+	if !slices.Equal(runs[0].Providers, []string{"fofa", "shodan"}) || runs[1].Providers == nil || len(runs[1].Providers) != 0 {
+		t.Fatalf("unexpected history providers: %v, %v", runs[0].Providers, runs[1].Providers)
+	}
+}
 
 func TestTaskCyberspaceDiscoveryRunAndEvidenceRoundTrip(t *testing.T) {
 	d, err := Open(testDSN(t))

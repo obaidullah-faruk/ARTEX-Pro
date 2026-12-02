@@ -77,9 +77,18 @@ SET collected_at=NULL,priority='low',assessment='升级前的候选结论。' WH
 	}
 	candidate.ServiceHints[0].Title = "Updated inventory record"
 	save()
-	if item := view(); item.LastReview == nil || !slices.Equal(item.ChangedFields, []string{"service_hints"}) ||
-		len(item.LastReview.Evidence.ServiceHints) != 1 || item.LastReview.Evidence.ServiceHints[0].Title != "Changed since the legacy review" {
+	item := view()
+	if item.LastReview == nil || item.LastReview.Assessment != "保留原始资产记录。" ||
+		!slices.Equal(item.ChangedFields, []string{"service_hints"}) {
 		t.Fatalf("changed evidence lost previous assessment: %+v", item)
+	}
+	var reviewedTitles []string
+	for _, hint := range item.LastReview.Evidence.ServiceHints {
+		reviewedTitles = append(reviewedTitles, hint.Title)
+	}
+	slices.Sort(reviewedTitles)
+	if !slices.Equal(reviewedTitles, []string{"Changed since the legacy review", "Original inventory record"}) {
+		t.Fatalf("review should retain all observations available at review time: %v", reviewedTitles)
 	}
 	if err := d.MarkTaskCyberspaceCandidatesScheduled(ctx, task.ID, []string{candidate.ID}); err != nil {
 		t.Fatal(err)

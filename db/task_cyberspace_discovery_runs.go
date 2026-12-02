@@ -108,7 +108,7 @@ func (d *DB) TaskCyberspaceDiscoveryRuns(ctx context.Context, taskID int64, limi
 	if limit < 1 || limit > 20 {
 		limit = 10
 	}
-	rows, err := d.QueryContext(ctx, `SELECT id,task_id,target,providers,state,attempt,warnings,summary,last_error,started_at,completed_at
+	rows, err := d.QueryContext(ctx, `SELECT id,task_id,target,array_to_json(providers),state,attempt,warnings,summary,last_error,started_at,completed_at
 FROM task_cyberspace_discovery_runs WHERE task_id=$1 ORDER BY id DESC LIMIT $2`, taskID, limit)
 	if err != nil {
 		return nil, err
@@ -117,9 +117,12 @@ FROM task_cyberspace_discovery_runs WHERE task_id=$1 ORDER BY id DESC LIMIT $2`,
 	out := make([]TaskCyberspaceDiscoveryRun, 0, limit)
 	for rows.Next() {
 		var run TaskCyberspaceDiscoveryRun
-		var warnings []byte
-		if err := rows.Scan(&run.ID, &run.TaskID, &run.Target, &run.Providers, &run.State, &run.Attempt, &warnings, &run.Summary, &run.LastError, &run.StartedAt, &run.CompletedAt); err != nil {
+		var providers, warnings []byte
+		if err := rows.Scan(&run.ID, &run.TaskID, &run.Target, &providers, &run.State, &run.Attempt, &warnings, &run.Summary, &run.LastError, &run.StartedAt, &run.CompletedAt); err != nil {
 			return nil, err
+		}
+		if err := json.Unmarshal(providers, &run.Providers); err != nil {
+			return nil, fmt.Errorf("decode cyberspace discovery providers: %w", err)
 		}
 		if err := json.Unmarshal(warnings, &run.Warnings); err != nil {
 			return nil, fmt.Errorf("decode cyberspace discovery warnings: %w", err)

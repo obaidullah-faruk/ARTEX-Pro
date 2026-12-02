@@ -348,7 +348,9 @@ func TestDiscoverTaskAttackSurfaceIntegration(t *testing.T) {
 	}
 
 	created, err := pg.CreateTaskWithOptions("测试 "+cyberspaceFixtureDomain, "目标说明 other.net", db.TaskCreateOptions{
-		CyberspaceProviderIDs: []string{"fofa"},
+		CyberspaceProviderIDs:            []string{"fofa"},
+		CyberspaceAuthorizationConfirmed: true,
+		CyberspaceAuthorizationScopes:    []string{cyberspaceFixtureDomain},
 	})
 	if err != nil {
 		t.Fatal("create isolated discovery task failed")

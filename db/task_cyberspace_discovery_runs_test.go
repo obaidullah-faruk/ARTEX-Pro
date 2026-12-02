@@ -105,7 +105,7 @@ func TestTaskCyberspaceDiscoveryRunAndEvidenceRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if run.Attempt != 1 || len(run.Providers) != 2 {
+	if run.Attempt != 1 || !slices.Equal(run.Providers, []string{"fofa", "shodan"}) {
 		t.Fatalf("start run = %+v", run)
 	}
 	if recovered, err := d.RecoverTaskCyberspaceDiscoveryRuns(ctx, task.ID); err != nil || recovered != 1 {

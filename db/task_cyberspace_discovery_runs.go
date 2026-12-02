@@ -32,12 +32,19 @@ func (d *DB) StartTaskCyberspaceDiscoveryRun(ctx context.Context, taskID int64, 
 	}
 	providers = distinctNonEmptyStrings(providers)
 	var run TaskCyberspaceDiscoveryRun
+	var rawProviders []byte
 	err := d.QueryRowContext(ctx, `INSERT INTO task_cyberspace_discovery_runs(task_id,target,providers,state)
 VALUES($1,$2,$3,'running')
-RETURNING id,task_id,target,providers,state,attempt,started_at`, taskID, strings.TrimSpace(target), providers).Scan(
-		&run.ID, &run.TaskID, &run.Target, &run.Providers, &run.State, &run.Attempt, &run.StartedAt,
+RETURNING id,task_id,target,array_to_json(providers),state,attempt,started_at`, taskID, strings.TrimSpace(target), providers).Scan(
+		&run.ID, &run.TaskID, &run.Target, &rawProviders, &run.State, &run.Attempt, &run.StartedAt,
 	)
-	return run, err
+	if err != nil {
+		return run, err
+	}
+	if err := json.Unmarshal(rawProviders, &run.Providers); err != nil {
+		return TaskCyberspaceDiscoveryRun{}, fmt.Errorf("decode cyberspace discovery providers: %w", err)
+	}
+	return run, nil
 }
 
 func (d *DB) CompleteTaskCyberspaceDiscoveryRun(ctx context.Context, id int64, state string, warnings []string, summary any, lastError string) error {
@@ -86,17 +93,21 @@ func (d *DB) RetryTaskCyberspaceDiscoveryRun(ctx context.Context, id int64) (Tas
 		return TaskCyberspaceDiscoveryRun{}, false, fmt.Errorf("invalid cyberspace discovery run")
 	}
 	var run TaskCyberspaceDiscoveryRun
+	var rawProviders []byte
 	err := d.QueryRowContext(ctx, `UPDATE task_cyberspace_discovery_runs
 SET state='running',attempt=attempt+1,warnings='[]'::jsonb,summary='{}'::jsonb,last_error='',started_at=now(),completed_at=NULL,updated_at=now()
 WHERE id=$1 AND state IN ('partial','failed') AND attempt < $2
-RETURNING id,task_id,target,providers,state,attempt,started_at`, id, MaxTaskCyberspaceDiscoveryAttempts).Scan(
-		&run.ID, &run.TaskID, &run.Target, &run.Providers, &run.State, &run.Attempt, &run.StartedAt,
+	RETURNING id,task_id,target,array_to_json(providers),state,attempt,started_at`, id, MaxTaskCyberspaceDiscoveryAttempts).Scan(
+		&run.ID, &run.TaskID, &run.Target, &rawProviders, &run.State, &run.Attempt, &run.StartedAt,
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return TaskCyberspaceDiscoveryRun{}, false, nil
 		}
 		return TaskCyberspaceDiscoveryRun{}, false, err
+	}
+	if err := json.Unmarshal(rawProviders, &run.Providers); err != nil {
+		return TaskCyberspaceDiscoveryRun{}, false, fmt.Errorf("decode cyberspace discovery providers: %w", err)
 	}
 	return run, true, nil
 }

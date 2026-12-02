@@ -112,10 +112,21 @@ func TestPauseTaskForLLMPersistsOneEventAndIsIdempotent(t *testing.T) {
 func TestLLMErrorFanOutOptInAndDigestPriority(t *testing.T) {
 	d := notifyTestDB(t)
 	ctx := context.Background()
+	task, err := d.CreateTask("LLM 投递测试", "验证通知分派", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+	filter, err := json.Marshal(notify.Filter{OnLLMError: true, TaskIDs: []int64{task.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	_ = newTestChannel(t, d, notify.KindDingTalk, NotifyModeDigest, `{}`)
-	digest := newTestChannel(t, d, notify.KindDingTalk, NotifyModeDigest, `{"on_llm_error":true,"task_ids":[7]}`)
+	digest := newTestChannel(t, d, notify.KindDingTalk, NotifyModeDigest, string(filter))
+	// The dispatcher can process old findings alongside this alert.
+	addTestEvent(t, d, notify.EventFindingCreated, 0, notify.Snapshot{Name: "Unrelated finding fixture", Severity: "high"})
 	raw, err := json.Marshal(notify.Snapshot{
-		Kind: notify.EventTaskLLMError, TaskID: 7, Name: "任务 #7 因 LLM 异常暂停", Severity: "high", LLMErrorKind: "request_timeout",
+		Kind: notify.EventTaskLLMError, TaskID: task.ID, Name: "任务因 LLM 异常暂停", Severity: "high", LLMErrorKind: "request_timeout",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -126,8 +137,18 @@ func TestLLMErrorFanOutOptInAndDigestPriority(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM notification_events WHERE id=$1`, eventID) })
-	if _, deliveries, err := d.FanOutPendingEvents(ctx, 10); err != nil || deliveries != 1 {
-		t.Fatalf("LLM 事件分派 deliveries=%d err=%v，期望仅命中 opt-in 渠道", deliveries, err)
+	var pending int
+	if err := d.QueryRowContext(ctx, `SELECT count(*) FROM notification_events WHERE NOT fanned_out AND id <= $1`, eventID).Scan(&pending); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := d.FanOutPendingEvents(ctx, pending); err != nil {
+		t.Fatal(err)
+	}
+	var deliveries, toDigest int
+	err = d.QueryRowContext(ctx, `SELECT count(*), count(*) FILTER (WHERE channel_id=$2)
+FROM notification_deliveries WHERE event_id=$1`, eventID, digest.ID).Scan(&deliveries, &toDigest)
+	if err != nil || deliveries != 1 || toDigest != 1 {
+		t.Fatalf("LLM 事件投递总数=%d，目标渠道=%d，err=%v，期望只命中 opt-in 渠道", deliveries, toDigest, err)
 	}
 	due, err := d.DigestBatchDue(ctx, digest.ID, 0)
 	if err != nil || due {

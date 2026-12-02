@@ -79,7 +79,7 @@ start_child() {
 stop_child_group() {
 	resolve_child_group
 	if [ "$child_group" -ne 0 ]; then
-		kill -TERM -- "-$child_group" 2>/dev/null || true
+		kill -TERM -"$child_group" 2>/dev/null || true
 	elif [ "$child" -ne 0 ]; then
 		kill -TERM "$child" 2>/dev/null || true
 	fi
@@ -93,13 +93,13 @@ reap_child_group() {
 	[ "$child_group" -ne 0 ] || return
 	stop_child_group
 	waited=0
-	while kill -0 -- "-$child_group" 2>/dev/null; do
+	while kill -0 -"$child_group" 2>/dev/null; do
 		[ "$waited" -ge "$REAP_GRACE_SECONDS" ] && break
 		sleep 1
 		waited=$((waited + 1))
 	done
-	if kill -0 -- "-$child_group" 2>/dev/null; then
-		kill -KILL -- "-$child_group" 2>/dev/null || true
+	if kill -0 -"$child_group" 2>/dev/null; then
+		kill -KILL -"$child_group" 2>/dev/null || true
 	fi
 }
 

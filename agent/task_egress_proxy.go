@@ -23,7 +23,10 @@ import (
 	"github.com/wpsec/ARTEX-local/db"
 )
 
-const maxTaskEgressDenialRecords = 100
+const (
+	maxTaskEgressDenialRecords = 100
+	wafNoiseRequestInterval    = time.Second
+)
 
 type taskEgressProxy struct {
 	listener           net.Listener
@@ -41,6 +44,12 @@ type taskEgressProxy struct {
 	tunnels            map[net.Conn]struct{}
 	denied             map[string]struct{}
 	denialLimitReached bool
+	wafNoiseMu         sync.Mutex
+	wafNoiseEnabled    bool
+	wafNoiseGate       chan struct{}
+	wafNoiseNext       time.Time
+	wafNoiseNow        func() time.Time
+	wafNoiseWait       func(context.Context, time.Duration) error
 }
 
 // approvedTaskService binds one manually approved service to its optional
@@ -431,6 +440,12 @@ func (p *taskEgressProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		request.URL.Host = net.JoinHostPort(endpoint, strconv.Itoa(port))
 		request.Host = r.Host
 	}
+	releaseWAFNoise, err := p.acquireWAFNoise(r.Context())
+	if err != nil {
+		http.Error(w, "task egress request cancelled", http.StatusRequestTimeout)
+		return
+	}
+	defer releaseWAFNoise()
 	response, err := p.transport.RoundTrip(request)
 	if err != nil {
 		http.Error(w, "upstream request failed", http.StatusBadGateway)
@@ -538,6 +553,11 @@ func (p *taskEgressProxy) serveConnect(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	releaseWAFNoise, err := p.acquireWAFNoise(r.Context())
+	if err != nil {
+		return
+	}
+	defer releaseWAFNoise()
 	upstream, err = p.dialTunnel(r.Context(), net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
 		return
@@ -664,6 +684,82 @@ func (p *taskEgressProxy) checkAllowed(ctx context.Context, host string, port in
 		p.mu.Unlock()
 	}
 	return err
+}
+
+// EnableWAFNoiseReduction serializes HTTP requests and CONNECT tunnels for this
+// Work after a WAF fingerprint is observed. It deliberately leaves routing and
+// DNS unchanged.
+func (p *taskEgressProxy) EnableWAFNoiseReduction() {
+	if p == nil {
+		return
+	}
+	p.wafNoiseMu.Lock()
+	p.wafNoiseEnabled = true
+	if p.wafNoiseGate == nil {
+		p.wafNoiseGate = make(chan struct{}, 1)
+	}
+	p.wafNoiseNext = time.Time{}
+	p.wafNoiseMu.Unlock()
+}
+
+func (p *taskEgressProxy) acquireWAFNoise(ctx context.Context) (func(), error) {
+	if p == nil {
+		return func() {}, nil
+	}
+	p.wafNoiseMu.Lock()
+	if !p.wafNoiseEnabled {
+		p.wafNoiseMu.Unlock()
+		return func() {}, nil
+	}
+	if p.wafNoiseGate == nil {
+		p.wafNoiseGate = make(chan struct{}, 1)
+	}
+	gate := p.wafNoiseGate
+	p.wafNoiseMu.Unlock()
+	select {
+	case gate <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if err := p.waitForWAFNoise(ctx); err != nil {
+		<-gate
+		return nil, err
+	}
+	return func() { <-gate }, nil
+}
+
+func (p *taskEgressProxy) waitForWAFNoise(ctx context.Context) error {
+	if p == nil {
+		return nil
+	}
+	p.wafNoiseMu.Lock()
+	if !p.wafNoiseEnabled {
+		p.wafNoiseMu.Unlock()
+		return nil
+	}
+	now := time.Now()
+	if p.wafNoiseNow != nil {
+		now = p.wafNoiseNow()
+	}
+	start := p.wafNoiseNext
+	if start.Before(now) {
+		start = now
+	}
+	p.wafNoiseNext = start.Add(wafNoiseRequestInterval)
+	p.wafNoiseMu.Unlock()
+	if delay := start.Sub(now); delay > 0 {
+		if p.wafNoiseWait != nil {
+			return p.wafNoiseWait(ctx, delay)
+		}
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return nil
 }
 
 func (p *taskEgressProxy) dialTunnel(ctx context.Context, target string) (net.Conn, error) {

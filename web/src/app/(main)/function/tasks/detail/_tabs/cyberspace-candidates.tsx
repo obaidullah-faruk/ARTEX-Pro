@@ -21,7 +21,7 @@ import type {
 
 const providers: Record<string, string> = {
   task_egress: "任务网络出口拦截",
-  // task_member_approval is retained only to render evidence saved before the terminology change.
+  // 历史证据键只用于渲染旧数据，不能据此推断当前数据模型。
   task_member_approval: "人工确认的服务",
   task_human_approval: "人工确认的服务",
   fofa: "FOFA",

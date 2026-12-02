@@ -404,7 +404,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// Run the WAF preflight before the model chooses its first network action. The
 	// result is emitted through the ordinary activity path, so Engine applies the
 	// same low-noise and pause policy as it does for a later tool observation.
-	tsx.preflightWAFW00F(ctx, intent, emit)
+	if tsx.preflightWAFW00F(ctx, intent, emit) && scopedEgress != nil {
+		scopedEgress.EnableWAFNoiseReduction()
+	}
 	// base = built-in worker tools ∪ host tools (traffic) ∪ default tools (incl. Bash);
 	// then augment with the agent's visible skills/MCP. During the SDK settlement
 	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).

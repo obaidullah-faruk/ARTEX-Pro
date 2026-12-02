@@ -221,10 +221,11 @@ func executeWAFW00F(parent context.Context, target string, timeoutSeconds int) (
 // executable Web service declared by the current red-team intent. It reports an
 // explicit outcome for unsupported profiles instead of silently mutating Host/SNI
 // semantics just to make wafw00f fit.
-func (t *ToolSet) preflightWAFW00F(ctx context.Context, intent *db.Node, emit func(db.Activity)) {
+func (t *ToolSet) preflightWAFW00F(ctx context.Context, intent *db.Node, emit func(db.Activity)) bool {
 	if emit == nil || !RunInfoFrom(ctx).NetworkRestricted {
-		return
+		return false
 	}
+	detected := false
 	for _, candidate := range t.wafw00fPreflightTargets(ctx, intent) {
 		result := WAFW00FProbeResult{Source: "wafw00f", Target: candidate.Target, Status: candidate.Status, Detail: candidate.Detail}
 		if result.Status == "" {
@@ -236,6 +237,7 @@ func (t *ToolSet) preflightWAFW00F(ctx context.Context, intent *db.Node, emit fu
 				result = probe
 			}
 		}
+		detected = detected || result.Detected
 		raw, err := json.Marshal(result)
 		if err != nil {
 			continue
@@ -246,6 +248,7 @@ func (t *ToolSet) preflightWAFW00F(ctx context.Context, intent *db.Node, emit fu
 		}
 		emit(db.Activity{Kind: "tool_result", Tool: "detect_wafw00f", ToolUseID: "waf-preflight:" + result.Target, Summary: summary, Detail: string(raw)})
 	}
+	return detected
 }
 
 func (t *ToolSet) wafw00fPreflightTargets(ctx context.Context, intent *db.Node) []wafw00fPreflightTarget {

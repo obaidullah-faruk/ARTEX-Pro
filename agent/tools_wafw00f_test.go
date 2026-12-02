@@ -123,7 +123,9 @@ func TestWAFW00FPreflightDeduplicatesDeclaredWebServices(t *testing.T) {
 	intent := &db.Node{Payload: []byte(`{"scope_host":"app.example.invalid","candidate_domain":"app.example.invalid","service_hints":[{"host":"app.example.invalid","port":"443","protocol":"https"},{"host":"app.example.invalid","port":"443","protocol":"https"}]}`)}
 	ctx := WithRunInfo(context.Background(), RunInfo{TaskID: task.ID, NetworkRestricted: true, EgressProxy: "http://127.0.0.1:43111"})
 	var activities []db.Activity
-	tools.preflightWAFW00F(ctx, intent, func(activity db.Activity) { activities = append(activities, activity) })
+	if !tools.preflightWAFW00F(ctx, intent, func(activity db.Activity) { activities = append(activities, activity) }) {
+		t.Fatal("detected WAF preflight must enable the worker noise-reduction path")
+	}
 	if called != 1 || len(activities) != 1 {
 		t.Fatalf("preflight calls=%d activities=%+v", called, activities)
 	}

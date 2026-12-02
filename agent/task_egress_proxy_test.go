@@ -139,3 +139,95 @@ func TestServeConnectRecordsUnapprovedServiceAsCandidate(t *testing.T) {
 		t.Fatal("unapproved HTTPS CONNECT did not produce a pending candidate")
 	}
 }
+
+func TestWAFNoiseReductionSerializesNewRequests(t *testing.T) {
+	base := time.Unix(0, 0)
+	now := base
+	var waits []time.Duration
+	proxy := &taskEgressProxy{
+		wafNoiseNow: func() time.Time { return now },
+		wafNoiseWait: func(ctx context.Context, delay time.Duration) error {
+			waits = append(waits, delay)
+			now = now.Add(delay)
+			return nil
+		},
+	}
+	proxy.EnableWAFNoiseReduction()
+	for range 3 {
+		if err := proxy.waitForWAFNoise(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(waits) != 2 || waits[0] != wafNoiseRequestInterval || waits[1] != wafNoiseRequestInterval {
+		t.Fatalf("WAF noise waits = %v, want two %s waits", waits, wafNoiseRequestInterval)
+	}
+}
+
+func TestWAFNoiseReductionHonorsCancellation(t *testing.T) {
+	proxy := &taskEgressProxy{wafNoiseEnabled: true, wafNoiseNext: time.Now().Add(time.Second)}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := proxy.waitForWAFNoise(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("wait error = %v, want context cancellation", err)
+	}
+}
+
+func TestWAFNoiseReductionAllowsOnlyOneInflightRequest(t *testing.T) {
+	proxy := &taskEgressProxy{
+		wafNoiseNow:  func() time.Time { return time.Unix(0, 0) },
+		wafNoiseWait: func(context.Context, time.Duration) error { return nil },
+	}
+	proxy.EnableWAFNoiseReduction()
+	firstRelease, err := proxy.acquireWAFNoise(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	secondAcquired := make(chan func(), 1)
+	secondErr := make(chan error, 1)
+	go func() {
+		release, err := proxy.acquireWAFNoise(context.Background())
+		if err != nil {
+			secondErr <- err
+			return
+		}
+		secondAcquired <- release
+	}()
+	select {
+	case release := <-secondAcquired:
+		release()
+		t.Fatal("second request acquired the WAF gate before the first request completed")
+	case err := <-secondErr:
+		t.Fatal(err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	firstRelease()
+	select {
+	case release := <-secondAcquired:
+		release()
+	case err := <-secondErr:
+		t.Fatal(err)
+	case <-time.After(time.Second):
+		t.Fatal("second request did not acquire the WAF gate after the first completed")
+	}
+}
+
+func TestWAFNoiseReductionGateHonorsCancellation(t *testing.T) {
+	proxy := &taskEgressProxy{
+		wafNoiseNow:  func() time.Time { return time.Unix(0, 0) },
+		wafNoiseWait: func(context.Context, time.Duration) error { return nil },
+	}
+	proxy.EnableWAFNoiseReduction()
+	firstRelease, err := proxy.acquireWAFNoise(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer firstRelease()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := proxy.acquireWAFNoise(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("gate wait error = %v, want context cancellation", err)
+	}
+}

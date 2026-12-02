@@ -216,6 +216,23 @@ func TestBuiltinSkillVisibilitySeedsAndPreservesOptOut(t *testing.T) {
 	if err != nil || ag == nil {
 		t.Fatalf("worker agent: %v", err)
 	}
+	const observationSkill = "interpret-cyberspace-observations"
+	auto, err := d.GetAgentByKey("auto")
+	if err != nil || auto == nil {
+		t.Fatalf("auto agent: %v", err)
+	}
+	assertObservationVisibility := func(agentID int64, want bool) {
+		t.Helper()
+		names, err := d.AgentSkillNames(agentID)
+		if err != nil || hasSkillName(names, observationSkill) != want {
+			t.Fatalf("agent %d observation skill visibility want=%t got=%v err=%v", agentID, want, names, err)
+		}
+	}
+	assertObservationVisibility(auto.ID, true)
+	assertObservationVisibility(ag.ID, false)
+	if err := d.ToggleSkillVisibility(auto.ID, observationSkill, false); err != nil {
+		t.Fatal(err)
+	}
 
 	skillNames := []string{
 		"application-security-testing",
@@ -231,6 +248,7 @@ func TestBuiltinSkillVisibilitySeedsAndPreservesOptOut(t *testing.T) {
 		}
 	}
 	reopen()
+	assertObservationVisibility(auto.ID, false)
 	visible, err := d.AgentSkillNames(ag.ID)
 	if err != nil {
 		t.Fatal(err)

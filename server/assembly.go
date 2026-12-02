@@ -184,6 +184,51 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 	}
 }
 
+var taskScopedHostToolAllowlist = map[string]struct{}{
+	"search_cyberspace_attack_surface":            {},
+	"list_cyberspace_attack_surface_candidates":   {},
+	"review_cyberspace_attack_surface_candidates": {},
+}
+
+func taskScopedHostTools(pg *db.DB, tools []actool.CoreTool, deferred map[string][]string) ([]actool.CoreTool, map[string][]string) {
+	customHTTP := map[string]bool{}
+	if pg != nil {
+		rows, err := pg.ListCustomTools()
+		if err != nil {
+			log.Printf("[tools] 任务出口受限，读取自定义工具清单失败，拒绝装配自定义工具: %v", err)
+		} else {
+			for _, row := range rows {
+				if row != nil && row.Enabled && row.Kind == "http" {
+					customHTTP[row.Key] = true
+				}
+			}
+		}
+	}
+
+	allowed := make(map[string]bool, len(taskScopedHostToolAllowlist)+len(customHTTP))
+	filtered := make([]actool.CoreTool, 0, len(tools))
+	for _, tool := range tools {
+		if tool == nil {
+			continue
+		}
+		name := tool.Name()
+		_, taskTool := taskScopedHostToolAllowlist[name]
+		if !taskTool && !customHTTP[name] {
+			continue
+		}
+		allowed[name] = true
+		filtered = append(filtered, tool)
+	}
+
+	filteredDeferred := make(map[string][]string)
+	for name, agents := range deferred {
+		if allowed[name] {
+			filteredDeferred[name] = agents
+		}
+	}
+	return filtered, filteredDeferred
+}
+
 func idSet(ids []int64) map[int64]bool {
 	m := make(map[int64]bool, len(ids))
 	for _, id := range ids {
@@ -242,6 +287,7 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 	// without ever referencing a tool that isn't injected (§14.1/§14.2).
 	const bashInteractiveShellNote = "\n\n需要【交互输入】的程序（msfconsole / ssh 交互登录 / mysql、psql、python 等 REPL / 密码或 yes/no 提示 / nc 反弹 shell）不要用 Bash（它没有 stdin、会卡住），改用 shell_open 开交互会话（用完 shell_close）。一次性、非交互命令仍用 Bash。"
 	agent.ToolResolve = func(ctx context.Context, agentKey string, tools []actool.CoreTool) []actool.CoreTool {
+		runInfo := agent.RunInfoFrom(ctx)
 		rows, err := pg.ListTools()
 		if err != nil {
 			log.Printf("[tools] 读取工具表失败，按代码默认放行: %v", err)
@@ -251,7 +297,6 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		for _, t := range rows {
 			byKey[t.Key] = t
 		}
-		runInfo := agent.RunInfoFrom(ctx)
 		resolve := func(t actool.CoreTool, row *db.Tool) actool.CoreTool {
 			var schema map[string]any
 			if len(row.Schema) > 0 {

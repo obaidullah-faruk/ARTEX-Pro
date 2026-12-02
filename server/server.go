@@ -17,8 +17,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
@@ -54,6 +56,9 @@ type Server struct {
 	jwtKeyMu     sync.RWMutex
 	jwtKeyPath   string
 	authChangeMu sync.RWMutex
+
+	cyberspace      *cyberspaceSearch
+	evidenceReviews sync.Map
 
 	// concMu serializes concurrency-cap decisions (admission + reconcile) so a
 	// scheduler tick and an HTTP settings change / task creation can't both count
@@ -165,6 +170,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{},
 		taskAgents:     map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
+	s.cyberspace = newCyberspaceSearch(m.pg, dataDir)
 	if !m.registerServer(s) {
 		s.Close()
 		return s
@@ -172,6 +178,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.llmHealth = newLLMHealthRegistry(m.pg, s.goBackground)
 	seedInstalledSkillVisibility(m.pg, skillDir)
 	s.initSideQuestions()
+	s.engine.SetLLMPauseHandler(s.pauseTaskForLLM)
 	// 熔断阈值/冷却是失败路径上的热参数，启动时把全局重试策略推给 Registry 一次；
 	// 之后每次保存策略再推一次（saveLLMRetryPolicy）。
 	s.applyRetryPolicy()
@@ -298,10 +305,21 @@ func (s *Server) restoreTaskRuntimes() {
 	// restore persisted paused state (so a task paused before restart stays paused).
 	for _, t := range m.LoadExisting() {
 		lifecycle := t.lifecycleSnapshot()
+		if t.llmStateSnapshot().FailoverState == "chain_exhausted" && !lifecycle.Paused && !isTerminalStatus(lifecycle.Status) {
+			s.pauseTaskForLLM(t, "quota_exhausted")
+			lifecycle = t.lifecycleSnapshot()
+		}
 		// clear stale 'running' intents from a prior crash/restart (no live worker
 		// owns them) so they re-claim instead of spinning forever in the UI.
 		if n, _ := t.Store.ResetRunningIntents(); n > 0 {
 			log.Printf("[engine] task %s 重置 %d 个残留 running 意图为 open", t.ID, n)
+		}
+		if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil && taskID > 0 && s.cyberspace != nil && s.cyberspace.db != nil {
+			if n, err := s.cyberspace.db.RecoverTaskCyberspaceDiscoveryRuns(s.ctx, taskID); err != nil {
+				log.Printf("[cyberspace-discovery] task %s 恢复发现记录失败: %v", t.ID, err)
+			} else if n > 0 {
+				log.Printf("[cyberspace-discovery] task %s 将 %d 条中断发现记录标记为可人工重试", t.ID, n)
+			}
 		}
 		if lifecycle.Paused {
 			s.engine.Pause(t.ID, agent.AbortPausedOnReload)
@@ -737,6 +755,17 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/asset-refs", s.taskAssetRefs)
 	mux.HandleFunc("POST /api/tasks/{id}/assets", s.attachTaskAssets)
 	mux.HandleFunc("DELETE /api/tasks/{id}/assets/{assetID}", s.detachTaskAsset)
+	mux.HandleFunc("GET /api/tasks/{id}/assets/{assetID}/cyberspace-preview", s.previewCyberspaceAsset)
+	mux.HandleFunc("POST /api/tasks/{id}/assets/{assetID}/cyberspace-observation", s.lookupCyberspaceAsset)
+	mux.HandleFunc("GET /api/tasks/{id}/cyberspace-candidates", s.listCyberspaceCandidateViews)
+	mux.HandleFunc("POST /api/tasks/{id}/cyberspace-candidates/{candidate_id}/decision", s.decideCyberspaceCandidate)
+	mux.HandleFunc("POST /api/tasks/{id}/cyberspace-candidates/{candidate_id}/result-review", s.reviewCyberspaceCandidateResult)
+	mux.HandleFunc("POST /api/tasks/{id}/cyberspace-candidates/result-reviews", s.reviewCyberspaceCandidateResults)
+	mux.HandleFunc("GET /api/tasks/{id}/cyberspace-discovery-runs", s.listTaskCyberspaceDiscoveryRuns)
+	mux.HandleFunc("POST /api/tasks/{id}/cyberspace-discovery/retry", s.retryTaskCyberspaceDiscovery)
+	mux.HandleFunc("GET /api/tasks/{id}/cyberspace-evidence", s.listCyberspaceEvidence)
+	mux.HandleFunc("POST /api/tasks/{id}/cyberspace-evidence", s.saveCyberspaceEvidence)
+	mux.HandleFunc("POST /api/tasks/{id}/cyberspace-review", s.runCyberspaceReview)
 	mux.HandleFunc("GET /api/tasks/{id}/intent-assets", s.taskIntentAssets)
 
 	// 工作空间文件管理器（针对 workDir）
@@ -894,6 +923,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/agents/{key}/prompt/preview", s.pgPreviewPrompt)
 	mux.HandleFunc("GET /api/agents/{key}/visibility", s.pgGetAgentVisibility)
 	mux.HandleFunc("PUT /api/agents/{key}/visibility", s.pgSetAgentVisibility)
+	mux.HandleFunc("GET /api/cyberspace-search/providers", s.listCyberspaceSearch)
+	mux.HandleFunc("PUT /api/cyberspace-search/providers/{provider}", s.saveCyberspaceSearch)
+	mux.HandleFunc("POST /api/cyberspace-search/test", s.testCyberspaceSearch)
+
 	// 内置工具目录（描述/参数默认值可改、按 agent 绑定；key 与 handler 在代码层）
 	mux.HandleFunc("GET /api/tools", s.pgListTools)
 	mux.HandleFunc("PUT /api/tools/{key}", s.pgUpdateTool)
@@ -1533,14 +1566,84 @@ type createTaskReq struct {
 	SeedFirstIntent      *bool    `json:"seed_first_intent,omitempty"` // 创建时直接下发一条种子意图(内容=描述+目标),让 worker 免等首轮 planner 直接开跑;省略/null=默认关闭,走标准先规划再执行。显式传 true 才开(CTF 常一 work 解决时可省掉开跑前的 planner 轮)。
 	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // 资产覆盖度功能;省略/null=默认开(true)。false=关闭覆盖度计算/展示/自动累积范围+隐藏 add_task_scope/list_untested_assets。company 关联不受影响。
 	// InterceptRules 任务级资产拦截/允许规则(创建时录入,存 task_intercept_rules,不进全局表)。
-	InterceptRules []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
-	RunWindow      *db.TaskRunWindow      `json:"run_window,omitempty"`
+	InterceptRules                   []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
+	RunWindow                        *db.TaskRunWindow      `json:"run_window,omitempty"`
+	CyberspaceProviderIDs            []string               `json:"cyberspace_provider_ids"`
+	CyberspaceSearchEnabled          bool                   `json:"cyberspace_search_enabled"`
+	CyberspaceAuthorizationConfirmed bool                   `json:"cyberspace_authorization_confirmed"`
+	CyberspaceAuthorizationScopes    []string               `json:"cyberspace_authorization_scopes,omitempty"`
+}
+
+func validateCyberspaceAuthorization(description, goal string, confirmed bool, rawScopes []string) error {
+	if !confirmed {
+		return fmt.Errorf("请先确认红队专项授权范围")
+	}
+	if len(rawScopes) == 0 || len(rawScopes) > db.MaxTaskCyberspaceAuthorizationScopes {
+		return fmt.Errorf("红队专项授权范围不能为空且最多 %d 条", db.MaxTaskCyberspaceAuthorizationScopes)
+	}
+	target := ""
+	if _, host, _, ok := parseTarget(description); ok {
+		target = host
+	} else if ip := net.ParseIP(strings.TrimSpace(description)); ip != nil {
+		target = ip.String()
+	} else if _, host, _, ok := parseTarget(goal); ok {
+		target = host
+	} else if ip := net.ParseIP(strings.TrimSpace(goal)); ip != nil {
+		target = ip.String()
+	}
+	if target == "" {
+		return fmt.Errorf("红队专项需要在描述或目标中填写可识别的域名或 IP")
+	}
+
+	targetIP := net.ParseIP(target)
+	covered := false
+	for _, raw := range rawScopes {
+		parsed, err := db.ParseAutoScopeLine(raw)
+		if err != nil {
+			return fmt.Errorf("红队专项授权范围无效：%w", err)
+		}
+		switch parsed.Kind {
+		case "domain":
+			if targetIP == nil {
+				host := db.DomainKey(target)
+				covered = covered || host == parsed.Domain || strings.HasSuffix(host, "."+parsed.Domain)
+			}
+		case "ip", "cidr":
+			if targetIP != nil {
+				_, network, parseErr := net.ParseCIDR(parsed.Net)
+				covered = covered || (parseErr == nil && network.Contains(targetIP))
+			}
+		default:
+			return fmt.Errorf("红队专项授权范围仅接受域名、IP 或 CIDR")
+		}
+	}
+	if !covered {
+		return fmt.Errorf("授权范围必须覆盖任务描述或目标中的起始域名/IP")
+	}
+	return nil
 }
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	var req createTaskReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	if !validTaskCyberspaceProviderIDs(req.CyberspaceProviderIDs) {
+		writeErr(w, http.StatusBadRequest, "任务搜索引擎选项无效或重复")
+		return
+	}
+	if req.CyberspaceSearchEnabled {
+		if len(req.CyberspaceProviderIDs) == 0 {
+			writeErr(w, http.StatusBadRequest, "红队专项至少需要选择一个可用搜索来源")
+			return
+		}
+		if err := validateCyberspaceAuthorization(req.Description, req.Goal, req.CyberspaceAuthorizationConfirmed, req.CyberspaceAuthorizationScopes); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	} else if len(req.CyberspaceProviderIDs) > 0 || req.CyberspaceAuthorizationConfirmed || len(req.CyberspaceAuthorizationScopes) > 0 {
+		writeErr(w, http.StatusBadRequest, "未启用红队专项时不能提交搜索来源或授权范围")
 		return
 	}
 	window, err := db.ValidateTaskRunWindow(req.RunWindow)
@@ -1599,9 +1702,12 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
-		CoverageEnabled: req.CoverageEnabled,
-		InterceptRules:  interceptRules,
-		RunWindow:       window,
+		CoverageEnabled:                  req.CoverageEnabled,
+		InterceptRules:                   interceptRules,
+		RunWindow:                        window,
+		CyberspaceProviderIDs:            req.CyberspaceProviderIDs,
+		CyberspaceAuthorizationConfirmed: req.CyberspaceSearchEnabled && req.CyberspaceAuthorizationConfirmed,
+		CyberspaceAuthorizationScopes:    req.CyberspaceAuthorizationScopes,
 	})
 	if err != nil {
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
@@ -1702,6 +1808,15 @@ func parseTarget(text string) (scheme, host string, port int, ok bool) {
 			port = portOr(u.Port(), defaultPort(scheme))
 			return scheme, host, port, true
 		}
+	}
+	if ipv6Host, ipv6Port, err := net.SplitHostPort(text); err == nil {
+		if ip := net.ParseIP(ipv6Host); ip != nil && ip.To4() == nil {
+			port = portOr(ipv6Port, 443)
+			return schemeForPort(port), ip.String(), port, true
+		}
+	}
+	if ip := net.ParseIP(strings.Trim(text, "[]")); ip != nil && ip.To4() == nil {
+		return "https", ip.String(), 443, true
 	}
 	if m := reIPPort.FindStringSubmatch(text); m != nil {
 		host = m[1]
@@ -3870,14 +3985,49 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 				s.engine.emitActivity(t, rec)
 			}
 			maTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
+			var hooks harness.HookRunner
+			if maTaskID > 0 {
+				selected, selectedErr := s.m.Assets().HasTaskCyberspaceSearchSelection(ctx, maTaskID)
+				authorized, authorizationErr := s.m.Assets().HasTaskCyberspaceAuthorization(ctx, maTaskID)
+				if selectedErr != nil || authorizationErr != nil {
+					log.Printf("[waf-pause] task %s: 主 Agent 无法确认红队专项状态: selection=%v authorization=%v", t.ID, selectedErr, authorizationErr)
+				} else if selected && authorized {
+					var detectionNoted sync.Once
+					var defenseDetected atomic.Bool
+					hooks = steerHooks{
+						inner: t.Guard.Hooks(),
+						onWAF: func(tool string, signal wafSignal) {
+							if signal.Detected {
+								defenseDetected.Store(true)
+							}
+							if !signal.Confirmed && signal.BlockingResponse && defenseDetected.Load() {
+								signal.Confirmed = true
+								signal.Detected = true
+							}
+							if !signal.Detected {
+								return
+							}
+							if signal.Confirmed {
+								s.engine.noteWAFRisk(t, 0, tool, signal)
+								s.cancelTaskChat(t.ID, agent.AbortChatWAFBlocked)
+								return
+							}
+							detectionNoted.Do(func() { s.engine.noteWAFRisk(t, 0, tool, signal) })
+						},
+					}
+				}
+			}
 			resume := func() { s.reviveTask(t) } // set_goals 新增目标 → 把任务拉回 running
 			// 把上传附件的【绝对路径】清单拼进发给 agent 的消息,它据此用 Read/Bash 打开文件。
 			// taskDir = agent 的工作目录(CWD),与 chatUpload 落盘、ensureRunDir 一致。
 			taskDir := filepath.Join(s.m.dir, "tasks", t.ID)
 			agentMsg := composeAgentMessage(agentMessage, req.Attachments, taskDir)
 			s.engine.BeginLLMCall(t.ID)
-			_, err := ma.Chat(ctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
+			_, err := ma.Chat(ctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, hooks, emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
 			s.engine.EndLLMCall(t.ID)
+			if errorKind, shouldPause := taskLLMPauseKind(err); shouldPause && ctx.Err() == nil {
+				s.pauseTaskForLLM(t, errorKind)
+			}
 			if err != nil && ctx.Err() == nil {
 				s.engine.emitActivity(t, db.Activity{Worker: "mainagent", Kind: "text", IsError: true, Summary: "（主 Agent 出错：" + err.Error() + "）", MainSeg: segPtr})
 			}

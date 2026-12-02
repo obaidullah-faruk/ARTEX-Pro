@@ -98,7 +98,7 @@ Copy-Item config.example.json config.json
 
 默认 Compose 部署只启动 ARTEX-Pro 和 PostgreSQL。OWASP ZAP 作为 ARTEX-Pro 容器内的进程运行，并通过内置 MCP 提供 Web 测试工具。
 
-项目版本记录在根目录的 `VERSION`，当前源码版本为 `0.3.19`，从原生 ARTEX `0.3.15` 接续。`artex-dev` 本地构建显示 `artex-pro-dev:0.3.19`。`v0.3.19` 正式版镜像为 `ghcr.io/wpsec/artex-pro`，带有 `0.3.19`、`v0.3.19` 和 `latest` 标签。部署时可在 `.env` 中把 `ARTEX_TAG` 设为固定版本，避免跟随 `latest` 更新。
+项目版本记录在根目录的 `VERSION`，当前源码版本为 `0.3.20`，从原生 ARTEX `0.3.15` 接续。`artex-dev` 本地构建显示 `artex-pro-dev:0.3.20`。`0.3.19` 是当前可用的正式版镜像，发布后可在 `.env` 中把 `ARTEX_TAG` 设为固定版本，避免跟随 `latest` 更新。
 
 需要 Docker Engine 和 Docker Compose。
 

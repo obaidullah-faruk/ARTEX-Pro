@@ -373,7 +373,8 @@ export interface TaskScopeRow {
   domain?: string;
   net?: string;
   value?: string;
-  source: "auto" | "agent" | "manual";
+  source: "auto" | "agent" | "manual" | "cyberspace";
+  discovery_sources?: string[];
   reason?: string;
 }
 
@@ -930,6 +931,208 @@ export interface TrafficHost {
 }
 
 // ---- App settings (runtime toggles) ----
+export type CyberspaceProductFingerprintMode = "basic" | "with_icon";
+
+type CyberspacePreviewProvider = {
+  id: string;
+  name: string;
+  lookup_ready: boolean;
+  product_fingerprint_modes?: CyberspaceProductFingerprintMode[];
+};
+
+export type CyberspaceAssetPreview = (
+  | { domain: string; ip?: never; certificate_provider?: never }
+  | { ip: string; domain?: never; certificate_provider?: CyberspacePreviewProvider }
+) & {
+  providers: CyberspacePreviewProvider[];
+};
+
+export interface CyberspaceAssetObservation {
+  provider: string;
+  status: "observed" | "no_record" | "unverified";
+  reason?: string;
+  count?: number;
+  observed_at?: string;
+  queried_at: string;
+  evidence_receipt?: string;
+  product_fingerprints?: {
+    title?: string;
+    protocol?: string;
+    port?: number;
+    server?: string;
+    icon_hash?: string;
+    hash_kind?: string;
+  }[];
+  product_fingerprints_truncated?: boolean;
+}
+
+export interface CyberspaceTaskEvidence
+  extends Omit<
+    CyberspaceAssetObservation,
+    "evidence_receipt" | "product_fingerprints" | "product_fingerprints_truncated"
+  > {
+  id: string;
+  asset_id: number;
+  asset: string;
+  kind: "domain" | "ip" | "certificate";
+  provider_id: string;
+}
+
+export interface CyberspaceCandidateEvidence {
+  icp?: string;
+  sources: string[];
+  relation?: string;
+  ownership_evidence: string[];
+  service_hints?: {
+    source: string;
+    host?: string;
+    connect_address?: string;
+    title?: string;
+    server?: string;
+    organization?: string;
+    asn?: string;
+    protocol?: string;
+    port?: string;
+    http_host?: string;
+    tls_mode?: "auto" | "none" | "explicit";
+    tls_server_name?: string;
+    allow_insecure_tls?: boolean;
+  }[];
+  related_addresses?: string[];
+  dns_evidence?: {
+    domain: string;
+    addresses?: string[];
+    cname_chain?: string[];
+    edge_signals?: string[];
+    resolved_at?: string;
+  }[];
+}
+
+export interface CyberspaceTaskCandidate {
+  candidate_id: string;
+  domain: string;
+  collected_at?: string;
+  evidence: CyberspaceCandidateEvidence;
+  last_review?: {
+    priority: string;
+    assessment: string;
+    recorded_at?: string;
+    evidence: CyberspaceCandidateEvidence;
+  };
+  changed_fields?: ("sources" | "ownership" | "service_hints")[];
+  handling_status: "pending" | "auto_accepted" | "approved" | "rejected";
+  handling_reason?: string;
+  execution_mode?: "full_asset" | "approved_services";
+  authorization_matched: boolean;
+  authorization_reason: string;
+  test_state: "not_scheduled" | "queued" | "running" | "paused" | "waf_paused" | "completed" | "needs_review";
+  test_reason?: string;
+  finding_count: number;
+  finding_summaries?: string[];
+  result_review_status?: "confirmed" | "follow_up";
+  result_review_reason?: string;
+  result_reviewed_at?: string;
+  result_review_history?: Array<{
+    status: "confirmed" | "follow_up";
+    reason: string;
+    reviewed_at: string;
+  }>;
+  waf_evidence?: {
+    target?: string;
+    status?: "detected" | "not_detected" | "blocked" | "unavailable" | "not_applicable";
+    source: string;
+    detected: boolean;
+    confirmed: boolean;
+    fingerprints?: string[];
+    detail?: string;
+    observed_at?: string;
+    observations?: Array<{
+      target?: string;
+      status: "detected" | "not_detected" | "blocked" | "unavailable" | "not_applicable";
+      source: string;
+      detected: boolean;
+      confirmed: boolean;
+      fingerprints?: string[];
+      detail?: string;
+      observed_at?: string;
+    }>;
+  };
+}
+
+export interface CyberspaceTaskCandidatePage {
+  items: CyberspaceTaskCandidate[];
+  has_more: boolean;
+  limit: number;
+}
+
+export interface CyberspaceDiscoveryRun {
+  id: number;
+  task_id: number;
+  target: string;
+  providers: string[];
+  state: "running" | "completed" | "partial" | "failed";
+  attempt: number;
+  warnings?: string[];
+  last_error?: string;
+  started_at: string;
+  completed_at?: string;
+}
+
+export interface CyberspaceCitedText {
+  text: string;
+  evidence_ids: string[];
+}
+
+export interface CyberspaceTaskReview {
+  id: string;
+  created_at: string;
+  evidence_ids: string[];
+  previous_id?: string;
+  new_evidence_ids: string[];
+  facts?: CyberspaceCitedText[];
+  result: {
+    conclusions: CyberspaceCitedText[];
+    conflicts: CyberspaceCitedText[] | null;
+    gaps: CyberspaceCitedText[] | null;
+    next: {
+      kind: "corroborate" | "review_ownership" | "review_observed_at";
+      evidence_id: string;
+    } | null;
+    change: CyberspaceCitedText | null;
+  };
+}
+
+export interface CyberspaceSearchProvider {
+  id: string;
+  name: string;
+  credential: string;
+  needs_account_id: boolean;
+  supports_email: boolean;
+  configured: boolean;
+  account_id_set: boolean;
+  email_set: boolean;
+  enabled: boolean;
+  asset_lookup_supported: boolean;
+  subdomain_discovery_supported: boolean;
+  discovery_capabilities: string[];
+  manual_fingerprint_capabilities?: string[];
+  revision: number;
+  test?: {
+    status: "passed" | "failed" | "unverified";
+    reason?: string;
+    tested_at: string;
+  };
+}
+
+export interface CyberspaceSearchConfig {
+  revision: number;
+  enabled: boolean;
+  api_key?: string;
+  account_id?: string;
+  email?: string;
+  clear?: boolean;
+}
+
 export interface Settings {
   traffic_capture: boolean;
   agent_traffic_binding: boolean; // Agent 自动绑定流量证据；新部署默认开启，不影响人工绑定
@@ -982,6 +1185,7 @@ export interface NotificationFilter {
   vulnclass_include?: string[]; // 空=全收；非空则要求漏洞类型命中任一关键词（大小写不敏感子串）
   vulnclass_exclude?: string[]; // 命中任一关键词即排除（排除优先于包含）
   on_status_change?: boolean; // 是否也接收漏洞处置状态变更事件
+  on_llm_error?: boolean; // 是否接收任务因 LLM 异常自动暂停的告警
 }
 
 // NotificationChannel 是一个渠道实例。config 的字段随 kind 而异，

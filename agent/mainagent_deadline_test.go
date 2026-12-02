@@ -28,7 +28,7 @@ func TestMainAgentChatSkipsSetupAfterDeadline(t *testing.T) {
 	defer cancel()
 
 	var main MainAgent
-	_, err := main.Chat(ctx, 0, 0, nil, nil, "", "", nil, nil, nil, nil, nil)
+	_, err := main.Chat(ctx, 0, 0, nil, nil, "", "", nil, nil, nil, nil, nil, nil)
 	if !errors.Is(err, windowClosed) {
 		t.Fatalf("Chat error = %v, want %v", err, windowClosed)
 	}

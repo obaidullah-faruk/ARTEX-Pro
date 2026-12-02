@@ -9,8 +9,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/wpsec/ARTEX-local/db"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/wpsec/ARTEX-local/db"
 )
 
 // assetInterceptCandidates 提取一条待插入资产输入项的 域名/IP/URL 候选串，用于资产拦截匹配。
@@ -62,6 +62,100 @@ func assetInputLabel(item assetInputItem) string {
 		return fmt.Sprintf("[%s] %s", typ, target)
 	}
 	return target
+}
+
+func assetCyberspaceAuthorizationTarget(item assetInputItem) string {
+	switch strings.TrimSpace(item.Type) {
+	case "root_domain", "subdomain":
+		return strings.TrimSpace(item.Domain)
+	case "ip":
+		return strings.TrimSpace(item.IP)
+	case "service":
+		if strings.TrimSpace(item.URL) != "" {
+			u, err := url.Parse(strings.TrimSpace(item.URL))
+			if err != nil || u.Hostname() == "" {
+				return strings.TrimSpace(item.URL)
+			}
+			return u.Hostname()
+		}
+		if strings.TrimSpace(item.Domain) != "" {
+			return strings.TrimSpace(item.Domain)
+		}
+		return strings.TrimSpace(item.IP)
+	case "endpoint":
+		u, err := url.Parse(strings.TrimSpace(item.URL))
+		if err != nil || u.Hostname() == "" {
+			return strings.TrimSpace(item.URL)
+		}
+		return u.Hostname()
+	default:
+		return ""
+	}
+}
+
+func (t *ToolSet) matchesApprovedCyberspaceService(item assetInputItem) (bool, bool, error) {
+	if t == nil || t.ts == nil || t.ownerNode <= 0 {
+		return false, false, nil
+	}
+	node, err := t.ts.GetNode(t.ownerNode)
+	if err != nil {
+		return false, false, err
+	}
+	if node == nil {
+		return false, false, fmt.Errorf("cyberspace intent is unavailable")
+	}
+	var payload struct {
+		Source        string                         `json:"source"`
+		ExecutionMode string                         `json:"execution_mode"`
+		ServiceHints  []db.TaskCyberspaceServiceHint `json:"service_hints"`
+	}
+	if err := json.Unmarshal(node.Payload, &payload); err != nil {
+		return false, false, err
+	}
+	if payload.Source != "cyberspace_search" || payload.ExecutionMode != db.TaskCyberspaceExecutionApprovedServices {
+		return false, false, nil
+	}
+	if len(payload.ServiceHints) == 0 {
+		return false, true, nil
+	}
+	if strings.TrimSpace(item.URL) == "" {
+		return false, true, nil
+	}
+	target := assetCyberspaceAuthorizationTarget(item)
+	if target == "" {
+		return false, true, nil
+	}
+	if ip := net.ParseIP(target); ip != nil {
+		target = ip.String()
+	} else {
+		target = db.DomainKey(target)
+	}
+	port := strconv.Itoa(item.Port)
+	if item.URL != "" {
+		u, err := url.Parse(item.URL)
+		if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return false, true, nil
+		}
+		if u.Port() != "" {
+			port = u.Port()
+		} else if strings.EqualFold(u.Scheme, "https") {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	for _, hint := range payload.ServiceHints {
+		host := strings.TrimSpace(hint.Host)
+		if ip := net.ParseIP(host); ip != nil {
+			host = ip.String()
+		} else {
+			host = db.DomainKey(host)
+		}
+		if host == target && strings.TrimSpace(hint.Port) == port {
+			return true, true, nil
+		}
+	}
+	return false, true, nil
 }
 
 // =====================================================================
@@ -200,7 +294,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 				}, "type"),
 			},
 		}, "assets"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.as == nil {
 				return actool.Errorf("insert_assets 未启用: AssetStore 未初始化"), nil
 			}
@@ -226,6 +320,14 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 
 			var results []result
 			var errs []errEntry
+			cyberspaceAuthorized := false
+			if taskID > 0 {
+				var err error
+				cyberspaceAuthorized, err = t.as.HasTaskCyberspaceAuthorization(ctx, taskID)
+				if err != nil {
+					return actool.Errorf("无法复核红队专项授权范围，拒绝登记资产"), nil
+				}
+			}
 
 			// 资产闸门规则一次性载入；读取失败则跳过判定（不阻断插入）。
 			// 拦截规则 = 全局 ∪ 任务级 block；允许规则 = 任务级 allow。
@@ -239,6 +341,34 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 			}
 
 			for i, item := range a.Assets {
+				if cyberspaceAuthorized && strings.TrimSpace(item.Type) != "app" {
+					target := assetCyberspaceAuthorizationTarget(item)
+					if target == "" {
+						errs = append(errs, errEntry{Index: i, Error: "红队专项资产缺少可核对授权的域名或 IP"})
+						continue
+					}
+					// 域名仍严格匹配创建时快照；IP 额外允许后端已按直连 A/AAAA
+					// 或已复核候选登记的资产，避免自动纳管 IP 的测试结果无法入库。
+					authorized, reason, err := t.as.TaskCyberspaceExecutionTargetMatch(ctx, taskID, target)
+					if err != nil || !authorized {
+						if err != nil {
+							reason = "授权范围检查失败"
+						}
+						errs = append(errs, errEntry{Index: i, Error: "红队专项拒绝登记：" + reason})
+						continue
+					}
+					if typ := strings.TrimSpace(item.Type); typ == "service" || typ == "endpoint" {
+						serviceAllowed, restricted, err := t.matchesApprovedCyberspaceService(item)
+						if err != nil {
+							errs = append(errs, errEntry{Index: i, Error: "红队专项无法核对批准的服务线索，拒绝登记服务"})
+							continue
+						}
+						if restricted && !serviceAllowed {
+							errs = append(errs, errEntry{Index: i, Error: "红队专项只允许登记人工确认的具体服务"})
+							continue
+						}
+					}
+				}
 				// 资产闸门：先拦截后允许，被拒的资产禁止插入（跳过 Upsert 及后续副作用）。
 				domains, ips, urls := assetInterceptCandidates(item)
 				if d := db.EvaluateAssetGate(blockRules, allowRules, domains, ips, urls); !d.Allowed {
@@ -642,7 +772,7 @@ func splitLines(s string) []string {
 
 // WorkerTools returns the tool set for a work agent.
 func (t *ToolSet) WorkerTools() []actool.CoreTool {
-	return []actool.CoreTool{
+	tools := []actool.CoreTool{
 		// list_findings 保留：报漏洞前先查本任务已确认漏洞，避免重复上报同一漏洞。
 		t.listFindings(),
 		t.addFinding(), t.recordFact(),
@@ -658,6 +788,13 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// 以下工具仍【不给】worker，只留给 planner/main（读上下文、跨 work 复盘是规划职责，
 		// worker 只做单条意图的执行与写回）：list_facts / list_companies / list_worker_traces。
 	}
+	if len(t.approvedServices) > 0 {
+		tools = append(tools, t.approvedServiceRequest(), t.wafw00fProbe())
+	} else if t.taskID > 0 && t.as != nil {
+		// 完整资产模式保留原有工具链；wafw00f 自己再按任务授权快照校验 target。
+		tools = append(tools, t.wafw00fProbe())
+	}
+	return tools
 }
 
 // MainAgentTools returns the human-interface tool set.

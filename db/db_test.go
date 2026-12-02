@@ -60,8 +60,10 @@ func TestBuiltinSkillVisibilityDefaults(t *testing.T) {
 		"authorized-pentest-router",
 		"conducting-internal-network-penetration-test",
 		"find-security-vulnerabilities-in-code",
+		"interpret-cyberspace-observations",
 		"owasp-top-10-testing",
 		"playwright-cli",
+		"redteam-cyberspace-attack-surface",
 		"scopesentry",
 		"web-app-penetration-testing",
 	}
@@ -71,6 +73,11 @@ func TestBuiltinSkillVisibilityDefaults(t *testing.T) {
 	for _, name := range wantSkills {
 		got := builtinSkillVisibility[name]
 		want := []string{"auto", "pentest", "worker"}
+		if name == "redteam-cyberspace-attack-surface" {
+			want = []string{"worker"}
+		} else if name == "interpret-cyberspace-observations" {
+			want = []string{"auto"}
+		}
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("%s visibility=%v, want agents %v", name, got, want)
 		}

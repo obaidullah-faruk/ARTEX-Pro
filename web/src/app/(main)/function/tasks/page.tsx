@@ -126,6 +126,7 @@ import type {
   AssetInterceptRuleInput,
   ChatAttachment,
   Company,
+  CyberspaceSearchProvider,
   DeleteTaskOptions,
   DeleteTaskResult,
   LLMProfile,
@@ -3097,6 +3098,12 @@ function CreateTaskSheet({
   const [companies, setCompanies] = React.useState<Company[]>([]);
   const [sourceTaskIDs, setSourceTaskIDs] = React.useState<string[]>([]);
   const [companyIDs, setCompanyIDs] = React.useState<number[]>([]);
+  const [cyberspaceProviders, setCyberspaceProviders] = React.useState<CyberspaceSearchProvider[] | null>(null);
+  const [redTeamSpecialEnabled, setRedTeamSpecialEnabled] = React.useState(false);
+  const [cyberspaceProviderIDs, setCyberspaceProviderIDs] = React.useState<string[]>([]);
+  const [cyberspaceAuthorizationScopes, setCyberspaceAuthorizationScopes] = React.useState("");
+  const [cyberspaceAuthorizationConfirmed, setCyberspaceAuthorizationConfirmed] = React.useState(false);
+  const [cyberspaceProviderError, setCyberspaceProviderError] = React.useState(false);
   const [llmProfileIDs, setLLMProfileIDs] = React.useState<string[]>([]);
   const [creating, setCreating] = React.useState(false);
   const [timeoutMin, setTimeoutMin] = React.useState(""); // 任务级超时(分钟);空/0 = 不限时
@@ -3124,6 +3131,22 @@ function CreateTaskSheet({
       .then(setCompanies)
       .catch(() => setCompanies([]));
   }, []);
+
+  React.useEffect(() => {
+    if (!open) return;
+    let active = true;
+    api
+      .cyberspaceSearchProviders()
+      .then((providers) => {
+        if (active) setCyberspaceProviders(providers);
+      })
+      .catch(() => {
+        if (active) setCyberspaceProviderError(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [open]);
 
   // pickFiles uploads the chosen files into this draft's staging dir and appends their
   // absolute paths to the description; the task's agents open them by path via Read/Bash.
@@ -3156,6 +3179,20 @@ function CreateTaskSheet({
       toast.error(`最多关联 ${MAX_SOURCE_TASKS} 个来源任务`);
       return;
     }
+    if (redTeamSpecialEnabled) {
+      if (cyberspaceProviderIDs.length === 0) {
+        toast.error("红队专项至少需要选择一个可用搜索来源");
+        return;
+      }
+      if (!cyberspaceAuthorizationConfirmed) {
+        toast.error("请确认红队专项授权范围");
+        return;
+      }
+      if (!cyberspaceAuthorizationScopes.trim()) {
+        toast.error("请填写红队专项授权范围");
+        return;
+      }
+    }
     if (
       runWindowEnabled &&
       (!runWindow.start_at || !runWindow.pause_at || !runWindow.time_zone || runWindow.pause_at <= runWindow.start_at)
@@ -3175,6 +3212,12 @@ function CreateTaskSheet({
         llmProfileIds: llmProfileIDs.map(Number),
         sourceTaskIds: sourceTaskIDs,
         companyIds: companyIDs,
+        cyberspaceProviderIDs: redTeamSpecialEnabled ? cyberspaceProviderIDs : [],
+        cyberspaceSearchEnabled: redTeamSpecialEnabled,
+        cyberspaceAuthorizationConfirmed: redTeamSpecialEnabled && cyberspaceAuthorizationConfirmed,
+        cyberspaceAuthorizationScopes: redTeamSpecialEnabled
+          ? cyberspaceAuthorizationScopes.split(/\r?\n/).map((scope) => scope.trim()).filter(Boolean)
+          : [],
         timeoutSeconds: timeoutSec,
         seedFirstIntent,
         runWindow: runWindowEnabled ? runWindow : undefined,
@@ -3192,6 +3235,10 @@ function CreateTaskSheet({
       setSelectedTemplateID(null);
       setSourceTaskIDs([]);
       setCompanyIDs([]);
+      setRedTeamSpecialEnabled(false);
+      setCyberspaceProviderIDs([]);
+      setCyberspaceAuthorizationScopes("");
+      setCyberspaceAuthorizationConfirmed(false);
       setLLMProfileIDs([]);
       setTimeoutMin("");
       setRunWindowEnabled(false);
@@ -3212,7 +3259,20 @@ function CreateTaskSheet({
   }
 
   return (
-    <Sheet open={open} onOpenChange={setOpen}>
+    <Sheet
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (nextOpen) {
+          setCyberspaceProviders(null);
+          setRedTeamSpecialEnabled(false);
+          setCyberspaceProviderIDs([]);
+          setCyberspaceAuthorizationScopes("");
+          setCyberspaceAuthorizationConfirmed(false);
+          setCyberspaceProviderError(false);
+        }
+        setOpen(nextOpen);
+      }}
+    >
       <SheetTrigger asChild>
         <Button size="sm">
           <PlusIcon /> 新建任务
@@ -3357,6 +3417,119 @@ function CreateTaskSheet({
               />
               <FieldDescription>按列表顺序故障转移；第一项为当前配置，仅在明确额度不足时切换下一项。</FieldDescription>
             </Field>
+
+            <FieldSet className="gap-3">
+              <FieldLegend variant="label">红队专项</FieldLegend>
+              <FieldDescription className="text-destructive">
+                勾选后会按所选来源进行被动发现，可能消耗供应商查询额度与 LLM Token。创建时确认一次授权范围；范围内归属明确的资产自动进入测试，归属存疑的高价值候选由人工复核。
+              </FieldDescription>
+              <label htmlFor="task-redteam-special" className="flex items-center gap-2 text-sm">
+                <Checkbox
+                  id="task-redteam-special"
+                  checked={redTeamSpecialEnabled}
+                  disabled={creating}
+                  onCheckedChange={(checked) => {
+                    const enabled = checked === true;
+                    setRedTeamSpecialEnabled(enabled);
+                    if (!enabled) setCyberspaceProviderIDs([]);
+                  }}
+                />
+                网络空间搜索引擎（实验功能）
+              </label>
+              {redTeamSpecialEnabled && (
+                <div className="grid gap-3 rounded-md border p-3">
+                  <div className="grid gap-2">
+                    <Label htmlFor="task-cyberspace-authorization-scopes">授权范围</Label>
+                    <Textarea
+                      id="task-cyberspace-authorization-scopes"
+                      rows={4}
+                      value={cyberspaceAuthorizationScopes}
+                      disabled={creating}
+                      onChange={(event) => setCyberspaceAuthorizationScopes(event.target.value)}
+                      placeholder={"已授权域名\n已授权 IP\n已授权 CIDR"}
+                      className="font-mono text-sm"
+                    />
+                    <FieldDescription>
+                      每行一项，仅填写已获授权的域名、IP 或 CIDR。范围必须覆盖描述或目标中的起始域名/IP；CDN、WAF 和共享入口地址只作为关联信息。
+                    </FieldDescription>
+                  </div>
+                  <label htmlFor="task-cyberspace-authorization-confirmed" className="flex items-start gap-2 text-sm">
+                    <Checkbox
+                      id="task-cyberspace-authorization-confirmed"
+                      checked={cyberspaceAuthorizationConfirmed}
+                      disabled={creating}
+                      onCheckedChange={(checked) => setCyberspaceAuthorizationConfirmed(checked === true)}
+                    />
+                    <span>
+                      我确认以上范围已获授权，允许 ARTEX-Pro 自动测试范围内归属明确的资产；归属证据不足的疑似资产需人工确认。
+                    </span>
+                  </label>
+                </div>
+              )}
+              <FieldDescription>
+                每个来源每次最多发现 100 条（VirusTotal 最多 40 条），本任务最多保存 500 个候选。FOFA 还提供 ICP、
+                证书组织及被动服务信息。范围内归属明确的资产会自动安排测试；其余有价值线索由人工逐项复核。
+              </FieldDescription>
+              {cyberspaceProviders === null && (
+                <FieldDescription>
+                  {cyberspaceProviderError
+                    ? "无法读取搜索引擎选项。提交后，此任务不使用搜索引擎。"
+                    : "正在读取搜索引擎选项…"}
+                </FieldDescription>
+              )}
+              {cyberspaceProviders?.length === 0 && <FieldDescription>暂无搜索引擎供应商。</FieldDescription>}
+              {cyberspaceProviders && cyberspaceProviders.length > 0 && (
+                <div className="grid gap-2 sm:grid-cols-2">
+                  {cyberspaceProviders.map((provider) => (
+                    <label
+                      key={provider.id}
+                      htmlFor={`task-cyberspace-${provider.id}`}
+                      className={cn(
+                        "flex items-center gap-2 rounded-md border px-3 py-2 text-sm",
+                        !redTeamSpecialEnabled && "cursor-not-allowed opacity-50",
+                      )}
+                    >
+                      <Checkbox
+                        id={`task-cyberspace-${provider.id}`}
+                        checked={cyberspaceProviderIDs.includes(provider.id)}
+                        disabled={
+                          (!provider.asset_lookup_supported && !provider.subdomain_discovery_supported) ||
+                          !provider.enabled ||
+                          !redTeamSpecialEnabled ||
+                          creating
+                        }
+                        onCheckedChange={(checked) =>
+                          setCyberspaceProviderIDs((ids) =>
+                            checked === true ? [...ids, provider.id] : ids.filter((id) => id !== provider.id),
+                          )
+                        }
+                      />
+                      <span className="flex flex-wrap items-baseline gap-x-2">
+                        <span>{provider.name}</span>
+                        {!provider.asset_lookup_supported && !provider.subdomain_discovery_supported && (
+                          <span className="text-muted-foreground text-xs">仅连接测试</span>
+                        )}
+                        {provider.discovery_capabilities?.length > 0 && (
+                          <span className="text-muted-foreground text-xs">
+                            自动发现：{provider.discovery_capabilities.join(" / ")}
+                          </span>
+                        )}
+                        {!!provider.manual_fingerprint_capabilities?.length && (
+                          <span className="text-muted-foreground text-xs">
+                            人工核验：{provider.manual_fingerprint_capabilities.join(" / ")}
+                          </span>
+                        )}
+                        {!provider.enabled && (
+                          <span className="text-muted-foreground text-xs">
+                            {provider.configured ? "已停用" : "未配置"}
+                          </span>
+                        )}
+                      </span>
+                    </label>
+                  ))}
+                </div>
+              )}
+            </FieldSet>
 
             <Field>
               <Label htmlFor="enable-run-window" className="flex items-center gap-2">

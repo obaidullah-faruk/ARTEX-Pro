@@ -12,11 +12,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/transcript"
 	"github.com/wpsec/ARTEX-local/agent"
 	"github.com/wpsec/ARTEX-local/db"
 	"github.com/wpsec/ARTEX-local/llmrec"
-	"github.com/Autumn-27/norma/llm"
-	"github.com/Autumn-27/norma/transcript"
 )
 
 type taskAgentBundle struct {
@@ -56,6 +56,7 @@ type taskLLMRuntime struct {
 type taskLLMError struct {
 	taskID         string
 	chainExhausted bool
+	pauseKind      string
 	cause          error
 }
 
@@ -76,6 +77,34 @@ func isTaskLLMRuntimeError(err error) bool {
 func isTaskLLMChainExhausted(err error) bool {
 	var target *taskLLMError
 	return errors.As(err, &target) && target.chainExhausted
+}
+
+func taskLLMPauseKind(err error) (string, bool) {
+	var target *taskLLMError
+	if !errors.As(err, &target) {
+		return "", false
+	}
+	if target.chainExhausted {
+		return "quota_exhausted", true
+	}
+	return target.pauseKind, target.pauseKind != ""
+}
+
+// isTaskLLMRequestTimeout runs only after a provider call returned while its
+// parent context remained live. That distinction prevents the task deadline and
+// per-work execution budget from being misclassified as a Provider timeout.
+func isTaskLLMRequestTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	if !isRetryableStreamError(err) {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "deadline exceeded") || strings.Contains(s, "timed out") || strings.Contains(s, "timeout")
 }
 
 // isQuotaExhaustedError is intentionally strict. A generic 429, auth error,
@@ -266,8 +295,16 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 		if callErr == nil {
 			return msg, sr, usage, nil
 		}
-		// profileID=0: 显式链已被清空;非额度错误:透传。二者都不改任务 failover 状态。
+		// profileID=0 表示 agent 绑定或全局 fallback。它没有可切换的任务链，
+		// 但明确额度耗尽仍应暂停整项任务，不能伪装成普通 model_error 继续消耗重试。
+		if selection.profileID == 0 && isQuotaExhaustedError(callErr) {
+			return llm.Message{}, "", llm.Usage{}, &taskLLMError{taskID: taskID, pauseKind: "quota_exhausted", cause: callErr}
+		}
+		// 非额度错误透传，不改任务 failover 状态。
 		if selection.profileID == 0 || !isQuotaExhaustedError(callErr) {
+			if ctx.Err() == nil && isTaskLLMRequestTimeout(callErr) {
+				return llm.Message{}, "", llm.Usage{}, &taskLLMError{taskID: taskID, pauseKind: "request_timeout", cause: callErr}
+			}
 			return llm.Message{}, "", llm.Usage{}, callErr
 		}
 		transition, markErr := hooks.exhaust(selection, callErr)
@@ -348,13 +385,21 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 			// profileID=0 means the explicit chain was cleared while this stable task
 			// bundle was still in use. Agent/global fallback errors follow the legacy
 			// behavior and never mutate task failover state.
+			if selection.profileID == 0 && isQuotaExhaustedError(streamErr) {
+				yield(llm.StreamEvent{}, &taskLLMError{taskID: taskID, pauseKind: "quota_exhausted", cause: streamErr})
+				return
+			}
 			if selection.profileID == 0 || !isQuotaExhaustedError(streamErr) {
 				for _, buffered := range pending {
 					if !yield(buffered, nil) {
 						return
 					}
 				}
-				yield(llm.StreamEvent{}, streamErr)
+				if ctx.Err() == nil && isTaskLLMRequestTimeout(streamErr) {
+					yield(llm.StreamEvent{}, &taskLLMError{taskID: taskID, pauseKind: "request_timeout", cause: streamErr})
+				} else {
+					yield(llm.StreamEvent{}, streamErr)
+				}
 				return
 			}
 			transition, markErr := hooks.exhaust(selection, streamErr)

@@ -141,3 +141,31 @@ func TestMatchStatusChangeRequiresOptIn(t *testing.T) {
 		t.Fatal("创建事件不应依赖 on_status_change")
 	}
 }
+
+func TestMatchLLMErrorRequiresOptInAndRespectsTaskScope(t *testing.T) {
+	ev := Snapshot{
+		Kind:      EventTaskLLMError,
+		TaskID:    7,
+		Severity:  "high",
+		AssetIDs:  []int64{99},
+		VulnClass: "LLM 异常",
+	}
+	if Match(Filter{}, ev) {
+		t.Fatal("LLM 异常通知默认必须关闭")
+	}
+	if !Match(Filter{
+		OnLLMError:       true,
+		MinSeverity:      "critical",
+		AssetIDs:         []int64{1},
+		VulnClassInclude: []string{"不会命中"},
+		VulnClassExclude: []string{"LLM"},
+	}, ev) {
+		t.Fatal("LLM 异常不应被漏洞级别、资产或漏洞类型过滤器拦截")
+	}
+	if Match(Filter{OnLLMError: true, TaskIDs: []int64{8}}, ev) {
+		t.Fatal("LLM 异常仍必须遵循任务范围")
+	}
+	if !Match(Filter{OnLLMError: true, TaskIDs: []int64{7}}, ev) {
+		t.Fatal("匹配任务范围的 LLM 异常应投递")
+	}
+}

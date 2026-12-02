@@ -7,11 +7,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/tool"
 	"github.com/wpsec/ARTEX-local/db"
 	"github.com/wpsec/ARTEX-local/guard"
 	"github.com/wpsec/ARTEX-local/intercept"
-	"github.com/Autumn-27/norma/llm"
-	"github.com/Autumn-27/norma/tool"
 )
 
 // Real PostgreSQL + SDK hooks: Worker reviews receive the current call only.
@@ -26,15 +26,15 @@ func TestWorkerReviewContextAcrossToolCalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = d.Close() })
-	expID, err := d.CreateExploration("只操作隔离测试目录", "验证创建和清理")
+	task, err := d.CreateTaskWithOptions("Worker 审核上下文", "验证创建和清理", db.TaskCreateOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ts := d.Exploration(expID)
-	taskID := fmt.Sprint(expID)
+	ts := d.Exploration(task.ExplorationID)
+	taskID := fmt.Sprint(task.ID)
 	t.Cleanup(func() {
 		_, _ = d.Exec(`DELETE FROM intercept_pending WHERE task_id=$1`, taskID)
-		_, _ = d.Exec(`DELETE FROM explorations WHERE id=$1`, expID)
+		_, _ = d.DeleteTaskCascade(task.ID, true, false)
 	})
 	ic := intercept.New(d)
 	priorTools, err := ic.GetEnabledTools()
@@ -93,8 +93,8 @@ func TestWorkerReviewContextAcrossToolCalls(t *testing.T) {
 	}
 	rawIntent, _ := json.Marshal(intentPayload)
 	worker := NewWorker(provider, "test-model", workDir, nil, 0, 3, probe)
-	_, _, err = worker.Execute(ctx, "test-agent", expID, nil, ts, &db.Node{ID: intentID, Payload: rawIntent}, guard.NewWithInterceptor(ic).Hooks(), nil, nil, nil)
-	runDir := ensureRunDir(workDir, expID, intentID)
+	_, _, err = worker.Execute(ctx, "test-agent", task.ID, d.Assets(), ts, &db.Node{ID: intentID, Payload: rawIntent}, guard.NewWithInterceptor(ic).Hooks(), nil, nil, nil)
+	runDir := ensureRunDir(workDir, task.ID, intentID)
 	if err != nil {
 		t.Fatal(err)
 	}

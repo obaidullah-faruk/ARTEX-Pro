@@ -50,7 +50,7 @@ type NotificationDelivery struct {
 	Snapshot      json.RawMessage `json:"snapshot,omitempty"`
 	// 联合加载的渲染上下文，不进 JSON（由 server 层组装 DTO）。
 	Channel *NotificationChannel `json:"-"`
-	// FindingID/EventKind 从事件带出，供历史列表直接跳转漏洞详情。
+	// FindingID/EventKind 从事件带出。任务级事件的 FindingID 为 0。
 	FindingID int64  `json:"finding_id,string"`
 	EventKind string `json:"event_kind"`
 	// ChannelName/ChannelKind 是列表展示用的冗余字段，省掉前端二次查询。
@@ -64,7 +64,7 @@ const notificationDeliveryCols = `d.id, d.event_id, d.channel_id, d.state, d.att
 // joinedDeliveryQuery 是投递行的统一读取形状：投递 + 事件快照 + 渠道配置。
 // 渲染一条消息三者缺一不可，分开查会写出三次往返。
 const joinedDeliveryQuery = `SELECT ` + notificationDeliveryCols + `,
-       e.snapshot, e.kind, e.finding_id,
+	       e.snapshot, e.kind, COALESCE(e.finding_id, 0),
        c.id, c.name, c.kind, c.enabled, c.config, c.mode, c.filter, c.rate_per_min
 FROM notification_deliveries d
 JOIN notification_events e ON e.id = d.event_id
@@ -137,6 +137,40 @@ LIMIT $5`,
 	}, nil)
 }
 
+// CountReadyLLMErrorDeliveries bounds the tokens reserved for priority alerts
+// so that a small alert batch does not consume the capacity for due digests.
+func (d *DB) CountReadyLLMErrorDeliveries(ctx context.Context, channelID int64, limit int) (int, error) {
+	var count int
+	err := d.QueryRowContext(ctx, `SELECT count(*) FROM (
+SELECT 1 FROM notification_deliveries d
+JOIN notification_channels c ON c.id = d.channel_id
+JOIN notification_events e ON e.id = d.event_id
+WHERE d.channel_id=$1 AND d.state IN ($2,$3) AND d.next_attempt_at <= now()
+  AND c.enabled AND e.kind='task_llm_error'
+LIMIT $4
+) AS ready`, channelID, NotifyStatePending, NotifyStateSending, limit).Scan(&count)
+	return count, err
+}
+
+// ClaimLLMErrorDeliveries claims task LLM pause alerts for immediate delivery,
+// including channels normally configured for digest mode.
+func (d *DB) ClaimLLMErrorDeliveries(ctx context.Context, channelID int64, limit int, lease time.Duration) ([]*NotificationDelivery, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	return d.claimDeliveries(ctx, lease, claimQuery{
+		sql: `SELECT dd.id FROM notification_deliveries dd
+JOIN notification_channels c ON c.id = dd.channel_id
+JOIN notification_events e ON e.id = dd.event_id
+WHERE dd.channel_id = $1 AND dd.state IN ($2,$3) AND dd.next_attempt_at <= now()
+  AND c.enabled AND e.kind = 'task_llm_error'
+ORDER BY dd.next_attempt_at, dd.id
+FOR UPDATE OF dd SKIP LOCKED
+LIMIT $4`,
+		args: []any{channelID, NotifyStatePending, NotifyStateSending, limit},
+	}, nil)
+}
+
 // DigestBatchDue 报告该渠道是否已攒够一个到期批次：存在待发投递，且**最老的那条**
 // 年龄已达到汇总周期。
 //
@@ -151,7 +185,9 @@ func (d *DB) DigestBatchDue(ctx context.Context, channelID int64, minAge time.Du
 	err := d.QueryRowContext(ctx, `SELECT EXISTS (
   SELECT 1 FROM notification_deliveries d
   JOIN notification_channels c ON c.id = d.channel_id
+  JOIN notification_events e ON e.id = d.event_id
   WHERE d.channel_id = $1 AND d.state IN ($2,$3) AND c.enabled
+	  AND e.kind <> 'task_llm_error'
   GROUP BY d.channel_id
   HAVING min(d.created_at) <= now() - make_interval(secs => $4)
 )`, channelID, NotifyStatePending, NotifyStateSending, int64(minAge.Seconds())).Scan(&due)
@@ -186,7 +222,9 @@ func (d *DB) ClaimDigestBatch(ctx context.Context, channelID int64, limit int, l
 	out, err := d.claimDeliveries(ctx, lease, claimQuery{
 		sql: `SELECT dd.id FROM notification_deliveries dd
 JOIN notification_channels c ON c.id = dd.channel_id
+JOIN notification_events e ON e.id = dd.event_id
 WHERE dd.channel_id = $1 AND dd.state IN ($2,$3) AND dd.next_attempt_at <= now() AND c.enabled
+  AND e.kind <> 'task_llm_error'
 ORDER BY dd.id
 FOR UPDATE OF dd SKIP LOCKED
 LIMIT $4`,

@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"testing"
 	"time"
@@ -57,6 +58,110 @@ func addTestEvent(t *testing.T, d *DB, kind string, findingID int64, snap notify
 	}
 	t.Cleanup(func() { d.Exec(`DELETE FROM notification_events WHERE id=$1`, id) })
 	return id
+}
+
+func TestPauseTaskForLLMPersistsOneEventAndIsIdempotent(t *testing.T) {
+	d := notifyTestDB(t)
+	ctx := context.Background()
+	task, err := d.CreateTask("LLM 暂停测试", "验证可恢复暂停", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+
+	mode, changed, err := d.PauseTaskForLLM(ctx, task.ID, "quota_exhausted")
+	if err != nil || !changed || mode != "" {
+		t.Fatalf("首次暂停 mode=%q changed=%v err=%v", mode, changed, err)
+	}
+	got, err := d.GetTask(task.ID)
+	if err != nil || got == nil || !got.Paused || got.Queued {
+		t.Fatalf("任务暂停状态不正确 task=%+v err=%v", got, err)
+	}
+	var (
+		eventID   int64
+		findingID sql.NullInt64
+		snapshot  []byte
+	)
+	err = d.QueryRowContext(ctx, `SELECT id, finding_id, snapshot FROM notification_events
+	WHERE kind=$1 AND snapshot->>'task_id'=($2::bigint)::text`, notify.EventTaskLLMError, task.ID).Scan(&eventID, &findingID, &snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM notification_events WHERE id=$1`, eventID) })
+	if findingID.Valid {
+		t.Fatalf("任务级 LLM 事件不应关联漏洞 finding=%d", findingID.Int64)
+	}
+	var snap notify.Snapshot
+	if err := json.Unmarshal(snapshot, &snap); err != nil {
+		t.Fatal(err)
+	}
+	if snap.TaskID != task.ID || snap.LLMErrorKind != "quota_exhausted" {
+		t.Fatalf("LLM 事件快照错误: %+v", snap)
+	}
+	if _, changed, err := d.PauseTaskForLLM(ctx, task.ID, "quota_exhausted"); err != nil || changed {
+		t.Fatalf("重复暂停 changed=%v err=%v，期望不重复创建事件", changed, err)
+	}
+	var eventCount int
+	err = d.QueryRowContext(ctx, `SELECT count(*) FROM notification_events
+	WHERE kind=$1 AND snapshot->>'task_id'=($2::bigint)::text`, notify.EventTaskLLMError, task.ID).Scan(&eventCount)
+	if err != nil || eventCount != 1 {
+		t.Fatalf("任务 LLM 暂停事件数=%d err=%v，期望仅一条", eventCount, err)
+	}
+}
+
+func TestLLMErrorFanOutOptInAndDigestPriority(t *testing.T) {
+	d := notifyTestDB(t)
+	ctx := context.Background()
+	task, err := d.CreateTask("LLM 投递测试", "验证通知分派", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+	filter, err := json.Marshal(notify.Filter{OnLLMError: true, TaskIDs: []int64{task.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = newTestChannel(t, d, notify.KindDingTalk, NotifyModeDigest, `{}`)
+	digest := newTestChannel(t, d, notify.KindDingTalk, NotifyModeDigest, string(filter))
+	// The dispatcher can process old findings alongside this alert.
+	addTestEvent(t, d, notify.EventFindingCreated, 0, notify.Snapshot{Name: "Unrelated finding fixture", Severity: "high"})
+	raw, err := json.Marshal(notify.Snapshot{
+		Kind: notify.EventTaskLLMError, TaskID: task.ID, Name: "任务因 LLM 异常暂停", Severity: "high", LLMErrorKind: "request_timeout",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var eventID int64
+	if err := d.QueryRowContext(ctx, `INSERT INTO notification_events(kind,finding_id,snapshot) VALUES($1,NULL,$2) RETURNING id`,
+		notify.EventTaskLLMError, string(raw)).Scan(&eventID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM notification_events WHERE id=$1`, eventID) })
+	var pending int
+	if err := d.QueryRowContext(ctx, `SELECT count(*) FROM notification_events WHERE NOT fanned_out AND id <= $1`, eventID).Scan(&pending); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := d.FanOutPendingEvents(ctx, pending); err != nil {
+		t.Fatal(err)
+	}
+	var deliveries, toDigest int
+	err = d.QueryRowContext(ctx, `SELECT count(*), count(*) FILTER (WHERE channel_id=$2)
+FROM notification_deliveries WHERE event_id=$1`, eventID, digest.ID).Scan(&deliveries, &toDigest)
+	if err != nil || deliveries != 1 || toDigest != 1 {
+		t.Fatalf("LLM 事件投递总数=%d，目标渠道=%d，err=%v，期望只命中 opt-in 渠道", deliveries, toDigest, err)
+	}
+	due, err := d.DigestBatchDue(ctx, digest.ID, 0)
+	if err != nil || due {
+		t.Fatalf("LLM 事件不应进入 digest 批次 due=%v err=%v", due, err)
+	}
+	ready, err := d.CountReadyLLMErrorDeliveries(ctx, digest.ID, 10)
+	if err != nil || ready != 1 {
+		t.Fatalf("应只为实际待送达的 LLM 事件预留额度 ready=%d err=%v", ready, err)
+	}
+	claimed, err := d.ClaimLLMErrorDeliveries(ctx, digest.ID, 10, time.Minute)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("优先领取 LLM 事件 count=%d err=%v", len(claimed), err)
+	}
 }
 
 func TestNotificationAssetNamesResolvesAndPreservesOrder(t *testing.T) {

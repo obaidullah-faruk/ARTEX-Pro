@@ -361,10 +361,21 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, state, id, s.expID, termin
 // state still matches expected. It is the state boundary used by pause/resume and
 // worker settlement, so a stale API read cannot overwrite a concurrent finish.
 func (s *ExplorationStore) CompareAndSetIntentState(id int64, expected, state string) (bool, error) {
+	return s.compareAndSetIntentState(id, expected, state, "")
+}
+
+// CompareAndSetIntentStateWithReason preserves a machine-readable pause or block
+// cause so a later task view can distinguish an intentional safety stop from a
+// generic queued or failed work item.
+func (s *ExplorationStore) CompareAndSetIntentStateWithReason(id int64, expected, state, reason string) (bool, error) {
+	return s.compareAndSetIntentState(id, expected, state, reason)
+}
+
+func (s *ExplorationStore) compareAndSetIntentState(id int64, expected, state, reason string) (bool, error) {
 	terminal := state == "done" || state == "blocked" || state == "exhausted" || state == "stopped"
 	res, err := s.db.Exec(`UPDATE exploration_nodes
-SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $5 THEN now() ELSE NULL END
-WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4`, state, id, s.expID, expected, terminal)
+SET state=$1, blocked_reason=NULLIF($2,''), content_version=content_version+1, completed_at = CASE WHEN $6 THEN now() ELSE NULL END
+WHERE id=$3 AND exploration_id=$4 AND kind='intent' AND state=$5`, state, reason, id, s.expID, expected, terminal)
 	if err != nil {
 		return false, err
 	}

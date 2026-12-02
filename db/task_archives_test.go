@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 type archiveJSONTestRows struct {
@@ -99,7 +101,7 @@ func TestWriteArchiveRowsProducesJSONSequence(t *testing.T) {
 }
 
 func TestTaskArchiveFormatCompatibility(t *testing.T) {
-	for _, version := range []int{TaskArchiveLegacyFormatVersion, TaskArchiveFormatVersion} {
+	for _, version := range []int{TaskArchiveLegacyFormatVersion, 3, TaskArchiveFormatVersion} {
 		if !IsTaskArchiveFormatSupported(version) {
 			t.Fatalf("archive format %d should be supported", version)
 		}
@@ -132,7 +134,9 @@ func TestTaskArchiveDatabaseRoundTrip(t *testing.T) {
 	if err := d.EnsureLLMUsageTable(); err != nil {
 		t.Fatal(err)
 	}
-	task, err := d.CreateTaskWithOptions("archive database roundtrip", "restore exact graph", TaskCreateOptions{Name: "cold task"})
+	task, err := d.CreateTaskWithOptions("archive database roundtrip", "restore exact graph", TaskCreateOptions{
+		Name: "cold task", CyberspaceProviderIDs: []string{"shodan", "zoomeye"},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,6 +172,32 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	}
 	assetID, err := d.Assets().UpsertRootDomain(UpsertRootDomainReq{Domain: fmt.Sprintf("archive-%d.example", task.ID), TaskID: task.ID})
 	if err != nil {
+		t.Fatal(err)
+	}
+	evidenceID, evidenceReviewID := uuid.NewString(), uuid.NewString()
+	observation := json.RawMessage(`{"kind":"domain","provider_id":"shodan","status":"no_record"}`)
+	if _, err := d.SaveTaskCyberspaceEvidence(t.Context(), task.ID, TaskCyberspaceEvidence{
+		ID: evidenceID, AssetID: assetID, Observation: observation,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.SaveTaskCyberspaceReview(t.Context(), task.ID, TaskCyberspaceReview{
+		ID: evidenceReviewID, Review: json.RawMessage(fmt.Sprintf(`{"evidence_ids":[%q]}`, evidenceID)),
+	}, []string{evidenceID}); err != nil {
+		t.Fatal(err)
+	}
+	candidateID := uuid.NewString()
+	if err := d.SaveTaskCyberspaceCandidates(t.Context(), task.ID, []TaskCyberspaceCandidate{{
+		ID: candidateID, Domain: fmt.Sprintf("candidate-%d.example.net", task.ID),
+		Sources: []string{"fofa", "shodan"}, Relation: "subdomain",
+		OwnershipEvidence: []string{"same_root_domain"},
+		ServiceHints:      []TaskCyberspaceServiceHint{{Source: "fofa", Title: "Synthetic test service", Protocol: "https", Port: "8443", Server: "test-server"}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpdateTaskCyberspaceCandidateReviews(t.Context(), task.ID, []TaskCyberspaceCandidateReview{{
+		ID: candidateID, Priority: "high", Assessment: "合成归档测试候选。",
+	}}); err != nil {
 		t.Fatal(err)
 	}
 	store := d.Exploration(task.ExplorationID)
@@ -222,11 +252,27 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	if snapshot.DataCounts["assets"] != 1 || snapshot.DataCounts["exploration_nodes"] < 2 {
 		t.Fatalf("unexpected snapshot counts: %#v", snapshot.DataCounts)
 	}
+	if snapshot.DataCounts["task_cyberspace_evidence"] != 1 || snapshot.DataCounts["task_cyberspace_reviews"] != 1 {
+		t.Fatal("snapshot omitted evidence or its review")
+	}
+	if snapshot.DataCounts["task_cyberspace_candidates"] != 1 {
+		t.Fatal("snapshot omitted the pending cyberspace candidate")
+	}
 	if err := d.CompleteTaskArchive(archive.ID, snapshot, "/tmp/test-task.tar.zst", "abc", 100, 50); err != nil {
 		t.Fatal(err)
 	}
 	if live, err := d.GetTask(task.ID); err != nil || live != nil {
 		t.Fatalf("archived task must be hidden, got %+v, %v", live, err)
+	}
+	if evidence, err := d.TaskCyberspaceEvidence(t.Context(), task.ID, nil); err != nil || len(evidence) != 0 {
+		t.Fatalf("hot evidence was not archived: %v", err)
+	}
+	if reviews, err := d.TaskCyberspaceReviews(t.Context(), task.ID); err != nil || len(reviews) != 0 {
+		t.Fatalf("hot reviews were not archived: %v", err)
+	}
+	var hotCandidates int
+	if err := d.QueryRow(`SELECT count(*) FROM task_cyberspace_candidates WHERE task_id=$1`, task.ID).Scan(&hotCandidates); err != nil || hotCandidates != 0 {
+		t.Fatalf("hot candidates were not archived: count=%d err=%v", hotCandidates, err)
 	}
 	var nodes, assets, usage int
 	if err := d.QueryRow(`SELECT count(*) FROM exploration_nodes WHERE exploration_id=$1`, task.ExplorationID).Scan(&nodes); err != nil {
@@ -285,6 +331,34 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	if live.Name != "cold task" || !live.Paused {
 		t.Fatalf("restored task metadata mismatch: %+v", live)
 	}
+	if evidence, err := d.TaskCyberspaceEvidence(t.Context(), task.ID, nil); err != nil || len(evidence) != 1 ||
+		evidence[0].ID != evidenceID || evidence[0].AssetID != assetID {
+		t.Fatalf("restored evidence did not retain its asset reference: %v", err)
+	}
+	candidates, candidateCount, err := d.ListTaskCyberspaceCandidates(t.Context(), task.ID, 10, 0)
+	if err != nil || candidateCount != 1 || len(candidates) != 1 || candidates[0].ID != candidateID ||
+		candidates[0].Priority != "high" || candidates[0].Assessment != "合成归档测试候选。" ||
+		len(candidates[0].ServiceHints) != 1 || candidates[0].ServiceHints[0].Port != "8443" {
+		t.Fatalf("candidate did not survive archive restore: rows=%+v total=%d err=%v", candidates, candidateCount, err)
+	}
+	views, more, err := d.TaskCyberspaceCandidateViews(t.Context(), task.ID, 0)
+	if err != nil || more || len(views) != 1 || views[0].CollectedAt == nil || views[0].LastReview == nil ||
+		views[0].LastReview.RecordedAt == nil || len(views[0].ChangedFields) != 0 ||
+		views[0].LastReview.Assessment != "合成归档测试候选。" {
+		t.Fatalf("candidate view did not retain review snapshot: rows=%+v more=%t err=%v", views, more, err)
+	}
+	var reviewInput struct {
+		EvidenceIDs []string `json:"evidence_ids"`
+	}
+	if review, err := d.TaskCyberspaceReview(t.Context(), task.ID, evidenceReviewID); err != nil ||
+		json.Unmarshal(review.Review, &reviewInput) != nil || len(reviewInput.EvidenceIDs) != 1 || reviewInput.EvidenceIDs[0] != evidenceID {
+		t.Fatalf("restored review did not retain its evidence reference: %v", err)
+	}
+	var restoredProviders string
+	if err := d.QueryRow(`SELECT array_to_json(cyberspace_provider_ids)::text FROM tasks WHERE id=$1`, task.ID).Scan(&restoredProviders); err != nil ||
+		restoredProviders != `["shodan","zoomeye"]` {
+		t.Fatalf("restored search providers = %q, err=%v", restoredProviders, err)
+	}
 	if err := d.QueryRow(`SELECT count(*) FROM exploration_nodes WHERE exploration_id=$1`, task.ExplorationID).Scan(&nodes); err != nil {
 		t.Fatal(err)
 	}
@@ -329,6 +403,25 @@ VALUES($1,$2,0,'quota_exhausted','balance exhausted',$3,$4,$3)`, task.ID, llmPro
 	}
 	if item, err := d.GetTaskArchive(archive.ID); err != nil || item != nil {
 		t.Fatalf("archive metadata must be consumed: %+v, %v", item, err)
+	}
+}
+
+func TestTaskArchiveRemapsCyberspaceEvidenceAsset(t *testing.T) {
+	evidenceID := uuid.NewString()
+	tables := map[string]json.RawMessage{
+		"task_cyberspace_evidence": json.RawMessage(fmt.Sprintf(`[{"id":%q,"asset_id":27}]`, evidenceID)),
+	}
+	remapped, err := remapArchiveAssetReferences(tables, map[int64]int64{27: 42})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var evidence []struct {
+		ID      string `json:"id"`
+		AssetID int64  `json:"asset_id"`
+	}
+	if err := json.Unmarshal(remapped["task_cyberspace_evidence"], &evidence); err != nil || len(evidence) != 1 ||
+		evidence[0].ID != evidenceID || evidence[0].AssetID != 42 {
+		t.Fatal("evidence ID must stay stable when its archived asset ID is remapped")
 	}
 }
 

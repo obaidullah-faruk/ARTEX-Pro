@@ -2481,6 +2481,10 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     if (m === "POST") throw new Error("演示模式不支持旁路提问");
   }
 
+  if (seg[0] === "tasks" && seg[2] === "cyberspace-candidates" && m === "GET") {
+    return { items: [], has_more: false, limit: 50 };
+  }
+
   // ── 写操作兜底：成功但不落库 ──
   if (["POST", "PUT", "PATCH", "DELETE"].includes(m)) return { ok: true };
 

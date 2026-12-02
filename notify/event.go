@@ -8,7 +8,7 @@ package notify
 // 而推送内容应当反映**事发当时**的结论——回查会得到「事后被改成 low」的
 // 危险误导。另外 fan-out 与渲染因此不必 JOIN findings/tasks/assets 三张表。
 type Snapshot struct {
-	// 事件类型：finding_created / finding_status_changed
+	// 事件类型：finding_created / finding_status_changed / task_llm_error
 	Kind      string  `json:"kind"`
 	FindingID int64   `json:"finding_id"`
 	TaskID    int64   `json:"task_id"`
@@ -20,11 +20,15 @@ type Snapshot struct {
 	// 仅 kind=finding_status_changed 时非空。
 	FromStatus string `json:"from_status,omitempty"`
 	ToStatus   string `json:"to_status,omitempty"`
+	// 仅 kind=task_llm_error 时非空；取值由服务端枚举，不透传 Provider 原始错误。
+	LLMErrorKind string `json:"llm_error_kind,omitempty"`
 }
 
 // Item 是一条待推送的漏洞，供渠道渲染。
 type Item struct {
 	FindingID int64
+	TaskID    int64
+	EventKind string
 	Name      string
 	VulnClass string
 	Severity  string
@@ -51,7 +55,7 @@ func (i Item) Title() string {
 	if i.VulnClass != "" {
 		return i.VulnClass
 	}
-	return "(未命名漏洞)"
+	return "(未命名事件)"
 }
 
 // Message 是一次渠道发送的完整内容。

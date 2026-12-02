@@ -46,6 +46,17 @@ RUN set -eux; \
     printf '%s\n' '#!/bin/sh' 'exec python3 /opt/sqlmap/sqlmap.py "$@"' > /out/usr/local/bin/sqlmap; \
     chmod 0755 /out/usr/local/bin/sqlmap
 
+# Keep wafw00f and its Python dependencies isolated from other runtime tools.
+FROM python:3.12-slim-bookworm AS wafw00f-runtime
+ARG WAFW00F_VERSION=2.4.2
+ENV PATH="/opt/wafw00f/bin:${PATH}"
+RUN python3 -m venv /opt/wafw00f \
+    && /opt/wafw00f/bin/pip install --no-cache-dir "wafw00f==${WAFW00F_VERSION}" \
+    && command -v wafw00f \
+    && wafw00f --help >/dev/null \
+    && mkdir -p /usr/share/doc/wafw00f \
+    && python3 -c "import urllib.request; urllib.request.urlretrieve('https://raw.githubusercontent.com/EnableSecurity/wafw00f/v${WAFW00F_VERSION}/LICENSE', '/usr/share/doc/wafw00f/copyright')"
+
 FROM python:3.12-slim-bookworm
 ARG TARGETARCH
 # 常用工具：ripgrep / curl / vim，加一批 recon 常备件（按需增删）。
@@ -71,10 +82,12 @@ RUN npm install -g puppeteer-core@23.11.1 \
     && ln -sf "$chromium_path" /usr/bin/chromium
 COPY --from=zap-runtime /zap /opt/zap
 COPY --from=zap-runtime /zap/ApacheLicense-2.0.txt /usr/share/doc/puppeteer-core/LICENSE
+COPY --from=wafw00f-runtime /opt/wafw00f /opt/wafw00f
+COPY --from=wafw00f-runtime /usr/share/doc/wafw00f/copyright /usr/share/doc/wafw00f/copyright
 COPY --from=web-tools /out/ /
 COPY tools/ffuf/web-common.txt /opt/artex/wordlists/web-common.txt
 ENV NODE_PATH="/usr/lib/node_modules"
-ENV PATH="/opt/zap:${PATH}"
+ENV PATH="/opt/wafw00f/bin:/opt/zap:${PATH}"
 WORKDIR /app
 COPY THIRD_PARTY_NOTICES.md /app/THIRD_PARTY_NOTICES.md
 # 预编译好的对应架构二进制（dist/amd64/artex 或 dist/arm64/artex）

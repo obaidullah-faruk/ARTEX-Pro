@@ -554,6 +554,7 @@ ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued BOOLEAN NOT NULL DEFAULT false
 -- 给 agent 开放 add_task_scope/list_untested_assets;false=全部关闭(见 task_scope.go)。
 -- 存量任务默认 true 保持原行为;company 关联(task_scope kind=company)不受此开关影响。
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS coverage_enabled BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS cyberspace_provider_ids TEXT[];
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS run_window JSONB;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS run_window_revision BIGINT NOT NULL DEFAULT 0;
 
@@ -678,6 +679,105 @@ CREATE TABLE IF NOT EXISTS task_asset_links (
 CREATE INDEX IF NOT EXISTS idx_task_asset_links_asset ON task_asset_links(asset_id, task_id);
 CREATE INDEX IF NOT EXISTS idx_task_asset_links_node ON task_asset_links(source_node_id)
     WHERE source_node_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS task_cyberspace_evidence (
+    task_id BIGINT NOT NULL,
+    id UUID NOT NULL,
+    asset_id BIGINT NOT NULL,
+    observation JSONB NOT NULL,
+    saved_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY(task_id, id),
+    FOREIGN KEY(task_id, asset_id) REFERENCES task_asset_links(task_id, asset_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_task_cyberspace_evidence_asset ON task_cyberspace_evidence(task_id, asset_id);
+
+CREATE TABLE IF NOT EXISTS task_cyberspace_candidates (
+    id                 UUID NOT NULL,
+    task_id            BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    domain             TEXT NOT NULL,
+    icp                TEXT NOT NULL DEFAULT '',
+    sources            TEXT[] NOT NULL DEFAULT '{}',
+    relation           TEXT NOT NULL DEFAULT '',
+    ownership_evidence TEXT[] NOT NULL DEFAULT '{}',
+    service_hints      JSONB NOT NULL DEFAULT '[]'::jsonb,
+    related_addresses  JSONB NOT NULL DEFAULT '[]'::jsonb,
+    dns_evidence       JSONB NOT NULL DEFAULT '[]'::jsonb,
+    waf_evidence       JSONB NOT NULL DEFAULT '{}'::jsonb,
+    priority           TEXT NOT NULL DEFAULT '' CHECK (priority IN ('', 'high', 'medium', 'low')),
+    assessment         TEXT NOT NULL DEFAULT '',
+    handling_status    TEXT NOT NULL DEFAULT 'pending' CHECK (handling_status IN ('pending','auto_accepted','approved','rejected')),
+    handling_reason    TEXT NOT NULL DEFAULT '',
+    execution_mode     TEXT NOT NULL DEFAULT '' CHECK (execution_mode IN ('','full_asset','approved_services')),
+    result_review_status TEXT NOT NULL DEFAULT '' CHECK (result_review_status IN ('','confirmed','follow_up')),
+    result_review_reason TEXT NOT NULL DEFAULT '',
+    result_reviewed_at TIMESTAMPTZ,
+    result_review_history JSONB NOT NULL DEFAULT '[]'::jsonb,
+    scheduled_at       TIMESTAMPTZ,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY(task_id, id),
+    UNIQUE(task_id, domain),
+    CHECK (jsonb_typeof(service_hints)='array'),
+    CHECK (jsonb_typeof(dns_evidence)='array'),
+    CHECK (jsonb_typeof(waf_evidence)='object'),
+    CHECK (jsonb_typeof(result_review_history)='array')
+);
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS service_hints JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS related_addresses JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS dns_evidence JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS waf_evidence JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS handling_status TEXT NOT NULL DEFAULT 'pending';
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS handling_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS execution_mode TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS result_review_status TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS result_review_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS result_reviewed_at TIMESTAMPTZ;
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS result_review_history JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE task_cyberspace_candidates DROP CONSTRAINT IF EXISTS task_cyberspace_candidates_result_review_status_check;
+ALTER TABLE task_cyberspace_candidates ADD CONSTRAINT task_cyberspace_candidates_result_review_status_check
+    CHECK (result_review_status IN ('','confirmed','follow_up'));
+ALTER TABLE task_cyberspace_candidates DROP CONSTRAINT IF EXISTS task_cyberspace_candidates_result_review_history_check;
+ALTER TABLE task_cyberspace_candidates ADD CONSTRAINT task_cyberspace_candidates_result_review_history_check
+    CHECK (jsonb_typeof(result_review_history)='array');
+ALTER TABLE task_cyberspace_candidates DROP CONSTRAINT IF EXISTS task_cyberspace_candidates_handling_status_check;
+ALTER TABLE task_cyberspace_candidates ADD CONSTRAINT task_cyberspace_candidates_handling_status_check
+    CHECK (handling_status IN ('pending','auto_accepted','approved','rejected'));
+ALTER TABLE task_cyberspace_candidates DROP CONSTRAINT IF EXISTS task_cyberspace_candidates_execution_mode_check;
+ALTER TABLE task_cyberspace_candidates ADD CONSTRAINT task_cyberspace_candidates_execution_mode_check
+    CHECK (execution_mode IN ('','full_asset','approved_services'));
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS collected_at TIMESTAMPTZ;
+ALTER TABLE task_cyberspace_candidates ADD COLUMN IF NOT EXISTS last_review JSONB;
+CREATE INDEX IF NOT EXISTS idx_task_cyberspace_candidates_pending
+    ON task_cyberspace_candidates(task_id, scheduled_at, domain);
+
+-- Passive discovery is a durable task operation: provider outages and rate limits
+-- must be visible and resumable instead of disappearing into a startup log line.
+CREATE TABLE IF NOT EXISTS task_cyberspace_discovery_runs (
+    id            BIGSERIAL PRIMARY KEY,
+    task_id       BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    target        TEXT NOT NULL,
+    providers     TEXT[] NOT NULL DEFAULT '{}',
+    state         TEXT NOT NULL CHECK (state IN ('running','completed','partial','failed')),
+    attempt       INTEGER NOT NULL DEFAULT 1 CHECK (attempt > 0),
+    warnings      JSONB NOT NULL DEFAULT '[]'::jsonb,
+    summary       JSONB NOT NULL DEFAULT '{}'::jsonb,
+    last_error    TEXT NOT NULL DEFAULT '',
+    started_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    completed_at  TIMESTAMPTZ,
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (jsonb_typeof(warnings)='array'),
+    CHECK (jsonb_typeof(summary)='object')
+);
+CREATE INDEX IF NOT EXISTS idx_task_cyberspace_discovery_runs_task
+    ON task_cyberspace_discovery_runs(task_id, started_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS task_cyberspace_reviews (
+    task_id BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    id UUID NOT NULL,
+    review JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY(task_id, id)
+);
 DROP TRIGGER IF EXISTS trg_task_asset_links_upd ON task_asset_links;
 CREATE TRIGGER trg_task_asset_links_upd BEFORE UPDATE ON task_asset_links
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -754,6 +854,7 @@ WHERE t.active_llm_profile_id IS NULL
 --     （root_domain→root_domain，subdomain/service/endpoint→subdomain(host)，ip→ip）；
 --     side-effect 派生的资产不入范围（钩子在 handler 顶层，派生在 db 层内部）。
 --   agent 填(source='agent')：add_task_scope 加 company/root_domain/subdomain/ip。
+--   cyberspace 填(source='cyberspace')：红队专项 Skill 评估后，由后端复核并明确选中的搜索候选。
 -- 覆盖度 = 匹配 active 行的 assets（分母）中，被 fact 节点锚定过的占比（分子）。
 CREATE TABLE IF NOT EXISTS task_scope (
     id          BIGSERIAL PRIMARY KEY,
@@ -772,6 +873,9 @@ ALTER TABLE task_scope ADD COLUMN IF NOT EXISTS value TEXT;
 ALTER TABLE task_scope DROP CONSTRAINT IF EXISTS task_scope_kind_check;
 ALTER TABLE task_scope ADD CONSTRAINT task_scope_kind_check
     CHECK (kind IN ('company','root_domain','subdomain','ip','cidr','icp','keyword'));
+ALTER TABLE task_scope DROP CONSTRAINT IF EXISTS task_scope_source_check;
+ALTER TABLE task_scope ADD CONSTRAINT task_scope_source_check
+    CHECK (source IN ('auto','agent','manual','cyberspace'));
 -- 去重：同一 task 的同一条范围只存一次（自动填批量插入靠它幂等）。
 DROP INDEX IF EXISTS uq_task_scope;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_task_scope_v2 ON task_scope(
@@ -779,6 +883,26 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_task_scope_v2 ON task_scope(
 CREATE INDEX IF NOT EXISTS idx_ts_domain  ON task_scope(domain) WHERE kind IN ('root_domain','subdomain');
 CREATE INDEX IF NOT EXISTS idx_ts_net     ON task_scope USING GIST(net inet_ops) WHERE kind IN ('ip','cidr');
 CREATE INDEX IF NOT EXISTS idx_ts_company ON task_scope(company_id) WHERE kind = 'company';
+
+-- 红队专项的初始授权快照与 task_scope 分离：后者可由人工补充，不能反向扩大专项授权。
+CREATE TABLE IF NOT EXISTS task_redteam_authorization_scopes (
+    id          BIGSERIAL PRIMARY KEY,
+    task_id     BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    kind        TEXT NOT NULL CHECK (kind IN ('root_domain','ip','cidr')),
+    domain      TEXT,
+    net         CIDR,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (
+        (kind = 'root_domain' AND domain IS NOT NULL AND net IS NULL)
+        OR (kind IN ('ip','cidr') AND domain IS NULL AND net IS NOT NULL)
+    )
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_task_redteam_authorization_scope
+    ON task_redteam_authorization_scopes(task_id, kind, COALESCE(domain,''), COALESCE(net::text,''));
+CREATE INDEX IF NOT EXISTS idx_task_redteam_authorization_domain
+    ON task_redteam_authorization_scopes(task_id, domain) WHERE kind='root_domain';
+CREATE INDEX IF NOT EXISTS idx_task_redteam_authorization_net
+    ON task_redteam_authorization_scopes USING GIST(net inet_ops) WHERE kind IN ('ip','cidr');
 
 -- =====================================================================
 -- E. Agents / 提示词模板 / 变量目录
@@ -1382,15 +1506,17 @@ CREATE TRIGGER trg_notification_channels_upd BEFORE UPDATE ON notification_chann
 -- finding 删除后事件不级联删除：与 findings 表「任务删除仍独立留存」的语义一致。
 CREATE TABLE IF NOT EXISTS notification_events (
     id         BIGSERIAL PRIMARY KEY,
-    -- finding_created | finding_status_changed
+    -- finding_created | finding_status_changed | task_llm_error
     kind       TEXT NOT NULL,
-    finding_id BIGINT NOT NULL,
+    finding_id BIGINT,
     snapshot   JSONB NOT NULL,
     -- fan-out 幂等标记：dispatcher 按此列取待分派事件，处理完置 true。
     -- 用列而非删行，以便投递历史能回溯到事件。
     fanned_out BOOLEAN NOT NULL DEFAULT false,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- 任务级运维事件（如 LLM 异常暂停）没有漏洞主体；存量漏洞事件仍保留 finding_id。
+ALTER TABLE notification_events ALTER COLUMN finding_id DROP NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_notification_events_pending
     ON notification_events(id) WHERE NOT fanned_out;
 

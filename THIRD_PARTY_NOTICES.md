@@ -37,3 +37,13 @@
 - 命令：`/usr/local/bin/sqlmap`
 - 未修改的完整源码及许可证：`/opt/sqlmap/`
 - ARTEX 仅提供独立命令行程序，不解析或转换其输出。
+
+## wafw00f
+
+- 上游项目：[EnableSecurity/wafw00f](https://github.com/EnableSecurity/wafw00f)
+- 固定版本：`2.4.2`
+- 上游许可：BSD 3-Clause
+- 隔离虚拟环境：`/opt/wafw00f/`
+- 命令：`/opt/wafw00f/bin/wafw00f`
+- 许可证全文：`/usr/share/doc/wafw00f/copyright`
+- ARTEX 通过任务代理调用 wafw00f；运行容器不会联网下载或安装工具。

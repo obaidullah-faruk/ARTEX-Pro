@@ -28,6 +28,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
+import { cyberspaceSourceLabels } from "@/lib/cyberspace-source-labels";
 import type {
   AssetInterceptKind,
   AssetInterceptRule,
@@ -74,10 +75,22 @@ const SCOPE_KIND_LABELS: Record<TaskScopeRow["kind"], string> = {
 };
 
 const SCOPE_SOURCE_LABELS: Record<TaskScopeRow["source"], string> = {
-  auto: "自动",
-  agent: "Agent",
-  manual: "手动",
+  auto: "任务内自主发现",
+  agent: "Agent 扩展",
+  manual: "人工加入",
+  cyberspace: "网络空间搜索引擎",
 };
+
+function scopeSourceLabel(row: TaskScopeRow): string {
+  const labels = row.discovery_sources?.map((source) => cyberspaceSourceLabels[source] ?? source).join("、");
+  const original = SCOPE_SOURCE_LABELS[row.source];
+  if (!labels) return original;
+  return row.source === "cyberspace" ? labels : `${original} · ${labels}`;
+}
+
+function scopeSourceTitle(row: TaskScopeRow): string {
+  return [scopeSourceLabel(row), row.reason].filter((part) => part?.trim()).join("\n");
+}
 
 function StatCard({
   label,
@@ -920,7 +933,12 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                     {SCOPE_KIND_LABELS[row.kind]}
                   </span>
                   <span className="min-w-0 flex-1 truncate font-mono text-xs">{scopeValue(row)}</span>
-                  <span className="text-muted-foreground shrink-0 text-xs">{SCOPE_SOURCE_LABELS[row.source]}</span>
+                  <span
+                    className="max-w-56 shrink-0 truncate text-muted-foreground text-xs"
+                    title={scopeSourceTitle(row)}
+                  >
+                    {scopeSourceLabel(row)}
+                  </span>
                   {row.task_id.toString() === taskId ? (
                     <Button
                       size="sm"

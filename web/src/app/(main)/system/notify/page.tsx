@@ -103,6 +103,7 @@ export default function NotifyPage() {
       taskIDsText: (f.task_ids ?? []).join(","),
       assetIDsText: (f.asset_ids ?? []).join(","),
       onStatusChange: f.on_status_change ?? false,
+      onLLMError: f.on_llm_error ?? false,
     });
     setOpen(true);
   }
@@ -160,6 +161,7 @@ export default function NotifyPage() {
       task_ids: parseIDs(form.taskIDsText),
       asset_ids: parseIDs(form.assetIDsText),
       on_status_change: form.onStatusChange,
+      on_llm_error: form.onLLMError,
     };
   }
 
@@ -269,7 +271,7 @@ export default function NotifyPage() {
         <div>
           <h1 className="text-xl font-semibold tracking-tight">通知推送</h1>
           <p className="text-muted-foreground text-sm">
-            发现漏洞时推送到钉钉 / 飞书 / 企业微信等渠道 · 每个渠道可独立设推送时机与过滤规则
+            发现漏洞或任务 LLM 异常时推送到钉钉 / 飞书 / 企业微信等渠道 · 每个渠道可独立设推送时机与过滤规则
           </p>
         </div>
         {meta && (
@@ -577,6 +579,14 @@ export default function NotifyPage() {
                       aria-label="接收状态变更"
                     />
                     漏洞处置状态变更时也推送（仅实时模式）
+                  </div>
+                  <div className="flex items-center gap-2 text-sm">
+                    <Switch
+                      checked={form.onLLMError}
+                      onCheckedChange={(v) => setF({ onLLMError: v })}
+                      aria-label="接收 LLM 异常"
+                    />
+                    任务因 LLM 超时或额度耗尽暂停时推送（始终实时）
                   </div>
                 </div>
               </div>

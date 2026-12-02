@@ -28,6 +28,15 @@ import type {
   ConvTokenSummary,
   CoverageAssetRefs,
   CoverageGraphData,
+  CyberspaceAssetObservation,
+  CyberspaceAssetPreview,
+  CyberspaceProductFingerprintMode,
+  CyberspaceSearchConfig,
+  CyberspaceSearchProvider,
+	CyberspaceDiscoveryRun,
+  CyberspaceTaskCandidatePage,
+  CyberspaceTaskEvidence,
+  CyberspaceTaskReview,
   DailyTokenBucket,
   DeleteTaskOptions,
   DeleteTaskResult,
@@ -306,6 +315,10 @@ export const api = {
     llmProfileIds?: number[];
     sourceTaskIds?: string[];
     companyIds?: number[];
+    cyberspaceProviderIDs?: string[];
+    cyberspaceSearchEnabled?: boolean;
+    cyberspaceAuthorizationConfirmed?: boolean;
+    cyberspaceAuthorizationScopes?: string[];
     timeoutSeconds?: number;
     seedFirstIntent?: boolean;
     planHeartbeatSeconds?: number;
@@ -321,6 +334,10 @@ export const api = {
       llm_profile_ids: input.llmProfileIds ?? [],
       source_task_ids: input.sourceTaskIds ?? [],
       company_ids: input.companyIds ?? [],
+      cyberspace_provider_ids: input.cyberspaceProviderIDs,
+      cyberspace_search_enabled: input.cyberspaceSearchEnabled ?? false,
+      cyberspace_authorization_confirmed: input.cyberspaceAuthorizationConfirmed ?? false,
+      cyberspace_authorization_scopes: input.cyberspaceAuthorizationScopes ?? [],
       timeout_seconds: input.timeoutSeconds ?? 0,
       seed_first_intent: input.seedFirstIntent ?? false,
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = 后端归一到默认 600(10min)
@@ -563,6 +580,80 @@ export const api = {
   registerTaskAssetScopes: (taskId: string, scope: CompanyScopeRule[]) =>
     post<TaskAssetScopeMutation>(`/tasks/${taskId}/assets`, { scope }),
   detachTaskAsset: (taskId: string, assetId: number) => del<{ detached: number }>(`/tasks/${taskId}/assets/${assetId}`),
+  taskCyberspacePreview: (taskId: string, assetId: number) =>
+    get<CyberspaceAssetPreview>(`/tasks/${encodeURIComponent(taskId)}/assets/${assetId}/cyberspace-preview`),
+  observeTaskAsset: (
+    taskId: string,
+    assetId: number,
+    providerId: string,
+    certificateSHA1?: string,
+    productMode?: CyberspaceProductFingerprintMode,
+  ) =>
+    post<CyberspaceAssetObservation>(`/tasks/${encodeURIComponent(taskId)}/assets/${assetId}/cyberspace-observation`, {
+      provider_id: providerId,
+      certificate_sha1: certificateSHA1,
+      product_fingerprint_mode: productMode,
+      include_evidence_receipt: true,
+    }),
+  taskCyberspaceEvidence: (taskId: string) =>
+    get<{ evidence: CyberspaceTaskEvidence[]; reviews: CyberspaceTaskReview[] }>(
+      `/tasks/${encodeURIComponent(taskId)}/cyberspace-evidence`,
+    ),
+  taskCyberspaceCandidates: (taskId: string, offset: number) =>
+    get<CyberspaceTaskCandidatePage>(`/tasks/${encodeURIComponent(taskId)}/cyberspace-candidates?offset=${offset}`),
+  taskCyberspaceDiscoveryRuns: (taskId: string, refresh = 0) =>
+    get<{ items: CyberspaceDiscoveryRun[] }>(
+      `/tasks/${encodeURIComponent(taskId)}/cyberspace-discovery-runs?refresh=${encodeURIComponent(String(refresh))}`,
+    ),
+  retryTaskCyberspaceDiscovery: (taskId: string) =>
+    post<{ queued: boolean }>(`/tasks/${encodeURIComponent(taskId)}/cyberspace-discovery/retry`),
+  decideTaskCyberspaceCandidate: (
+    taskId: string,
+    candidateId: string,
+    decision: "approve" | "reject",
+    reason: string,
+    serviceHintIndexes: number[] = [],
+    executionMode: "full_asset" | "approved_services" = "approved_services",
+    serviceProfiles: Array<{
+      index: number;
+      http_host?: string;
+      tls_mode?: "auto" | "none" | "explicit";
+      tls_server_name?: string;
+      allow_insecure_tls?: boolean;
+    }> = [],
+  ) =>
+    post<{ candidate_id: string; handling_status: string; created_test_intents?: number }>(
+      `/tasks/${encodeURIComponent(taskId)}/cyberspace-candidates/${encodeURIComponent(candidateId)}/decision`,
+      {
+        decision,
+        reason,
+        execution_mode: executionMode,
+        service_hint_indexes: serviceHintIndexes,
+        service_profiles: serviceProfiles,
+      },
+    ),
+  reviewTaskCyberspaceCandidateResult: (
+    taskId: string,
+    candidateId: string,
+    decision: "confirmed" | "follow_up",
+    reason: string,
+  ) =>
+    post<{ candidate_id: string; result_review_status: "confirmed" | "follow_up"; result_review_reason: string }>(
+      `/tasks/${encodeURIComponent(taskId)}/cyberspace-candidates/${encodeURIComponent(candidateId)}/result-review`,
+      { decision, reason },
+    ),
+  reviewTaskCyberspaceCandidateResults: (
+    taskId: string,
+    reviews: Array<{ candidate_id: string; decision: "confirmed" | "follow_up"; reason: string }>,
+  ) =>
+    post<{ reviewed: number }>(`/tasks/${encodeURIComponent(taskId)}/cyberspace-candidates/result-reviews`, { reviews }),
+  saveTaskCyberspaceEvidence: (taskId: string, receipt: string) =>
+    post<CyberspaceTaskEvidence>(`/tasks/${encodeURIComponent(taskId)}/cyberspace-evidence`, { receipt }),
+  reviewTaskCyberspaceEvidence: (taskId: string, evidenceIds: string[], previousId?: string) =>
+    post<CyberspaceTaskReview>(`/tasks/${encodeURIComponent(taskId)}/cyberspace-review`, {
+      evidence_ids: evidenceIds,
+      previous_id: previousId,
+    }),
   taskIntentAssets: (taskId: string) =>
     get<{ assets: IntentAsset[] }>(`/tasks/${taskId}/intent-assets`).then((r) => arr(r.assets)),
 
@@ -1155,6 +1246,13 @@ export const api = {
   getAgentVisibility: (key: string) => get<{ mcp: number[]; skill: string[] }>(`/agents/${key}/visibility`),
   setAgentVisibility: (key: string, mcp: number[], skill: string[]) =>
     put<{ ok: boolean }>(`/agents/${key}/visibility`, { mcp, skill }),
+
+  cyberspaceSearchProviders: () =>
+    get<{ providers: CyberspaceSearchProvider[] }>("/cyberspace-search/providers").then((r) => arr(r.providers)),
+  saveCyberspaceSearchProvider: (id: string, config: CyberspaceSearchConfig) =>
+    put<CyberspaceSearchProvider>(`/cyberspace-search/providers/${encodeURIComponent(id)}`, config),
+  testCyberspaceSearchProviders: () =>
+    post<{ providers: CyberspaceSearchProvider[] }>("/cyberspace-search/test").then((r) => arr(r.providers)),
 
   // ---- tools (内置工具目录) ----
   tools: () => get<{ tools: Tool[] }>("/tools").then((r) => arr(r.tools)),

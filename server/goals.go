@@ -66,6 +66,13 @@ func (s *Server) startTaskEngine(t *Task) {
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
 	}
+	if summary := s.runTaskCyberspaceDiscovery(ctx, t); summary.TargetDomain != "" || summary.TargetIP != "" || summary.CandidatesSaved > 0 || len(summary.Warnings) > 0 {
+		message := fmt.Sprintf("网络空间搜索已由后端完成：保存候选 %d 个，自动安排测试 %d 个，待人工复核 %d 个", summary.CandidatesSaved, summary.AutoScheduled, summary.PendingCandidates)
+		if len(summary.Warnings) > 0 {
+			message += "；" + strings.Join(summary.Warnings, "；")
+		}
+		s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: message})
+	}
 	s.engine.Run(s.ctx, t)
 }
 

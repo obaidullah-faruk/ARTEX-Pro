@@ -94,7 +94,7 @@ const copyReproductionComponents: Components = {
 
     return (
       <div className="my-1.5 overflow-hidden rounded-md bg-muted/70">
-        <div className="flex justify-end border-border/70 border-b px-2 py-1">
+        <div className="flex justify-start border-border/70 border-b px-2 py-1">
           <CopyButton
             text={codeText}
             label={copyAction.label}

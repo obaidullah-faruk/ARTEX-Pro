@@ -29,26 +29,55 @@ REAP_GRACE_SECONDS=2
 
 child=0
 child_group=0
+child_group_file=
 stopping=0
+
+# resolve_child_group reads the PID written by the process that actually became
+# the session leader. Some setsid implementations fork before exec, so $! can
+# name a short-lived launcher rather than the group that owns the sidecars.
+resolve_child_group() {
+	[ "$child_group" -ne 0 ] && return
+	if [ -n "$child_group_file" ] && [ -r "$child_group_file" ]; then
+		group=$(cat "$child_group_file" 2>/dev/null || true)
+		case "$group" in
+			''|*[!0-9]*) ;;
+			*) child_group=$group ;;
+		esac
+	fi
+	[ "$child_group" -ne 0 ] || child_group=$child
+}
+
+clear_child_group_file() {
+	if [ -n "$child_group_file" ]; then
+		rm -f "$child_group_file"
+	fi
+	child_group_file=
+}
 
 # Run each application boot in its own session. A Go runtime fault bypasses
 # defers, so the shell has to reap sidecars such as ZAP before it restarts the
 # backend; otherwise a stale listener poisons the next boot.
 start_child() {
-	if command -v setsid >/dev/null 2>&1; then
-		setsid "$BIN" "$@" &
+	child=0
+	child_group=0
+	clear_child_group_file
+	if command -v setsid >/dev/null 2>&1 && setsid --help 2>&1 | grep -q -- '--wait' && child_group_file=$(mktemp "${TMPDIR:-/tmp}/artex-session.XXXXXX"); then
+		# --wait keeps $! tied to the actual backend even when setsid must fork to
+		# create a new session. Without it, the supervisor could restart while the
+		# real session and its sidecars were still alive.
+		setsid --wait sh -c 'printf "%s\n" "$$" > "$1"; shift; exec "$@"' sh "$child_group_file" "$BIN" "$@" &
 		child=$!
-		child_group=$child
 		return
 	fi
 
-	echo "[artex] setsid 不可用，无法在异常退出后回收所有子进程" >&2
+	clear_child_group_file
+	echo "[artex] setsid --wait 或临时会话文件不可用，无法在异常退出后回收所有子进程" >&2
 	"$BIN" "$@" &
 	child=$!
-	child_group=0
 }
 
 stop_child_group() {
+	resolve_child_group
 	if [ "$child_group" -ne 0 ]; then
 		kill -TERM -- "-$child_group" 2>/dev/null || true
 	elif [ "$child" -ne 0 ]; then
@@ -60,6 +89,7 @@ stop_child_group() {
 # the next boot's listeners. Give normal shutdown a bounded grace period, then
 # force the old session down before the supervisor starts another backend.
 reap_child_group() {
+	resolve_child_group
 	[ "$child_group" -ne 0 ] || return
 	stop_child_group
 	waited=0
@@ -101,6 +131,7 @@ while :; do
 	reap_child_group
 	child=0
 	child_group=0
+	clear_child_group_file
 
 	if [ "$stopping" -eq 1 ]; then
 		echo "[artex] 已停止"

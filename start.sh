@@ -25,6 +25,7 @@ BIN=./artex
 
 RESTART_CODE=75
 MAX_DELAY=60
+REAP_GRACE_SECONDS=2
 
 child=0
 child_group=0
@@ -55,6 +56,23 @@ stop_child_group() {
 	fi
 }
 
+# A backend crash can leave a child that ignores SIGTERM long enough to poison
+# the next boot's listeners. Give normal shutdown a bounded grace period, then
+# force the old session down before the supervisor starts another backend.
+reap_child_group() {
+	[ "$child_group" -ne 0 ] || return
+	stop_child_group
+	waited=0
+	while kill -0 -- "-$child_group" 2>/dev/null; do
+		[ "$waited" -ge "$REAP_GRACE_SECONDS" ] && break
+		sleep 1
+		waited=$((waited + 1))
+	done
+	if kill -0 -- "-$child_group" 2>/dev/null; then
+		kill -KILL -- "-$child_group" 2>/dev/null || true
+	fi
+}
+
 # 转发停止信号给 artex 本体。
 #
 # Docker 下这是必需的：docker stop 只把 SIGTERM 发给 PID 1（也就是本脚本），
@@ -79,8 +97,8 @@ while :; do
 		code=$?
 	fi
 	# The direct child is gone, but a crash can leave grandchildren reparented to
-	# this script. Terminate their dedicated session before starting another boot.
-	stop_child_group
+	# this script. Reap their dedicated session before starting another boot.
+	reap_child_group
 	child=0
 	child_group=0
 
